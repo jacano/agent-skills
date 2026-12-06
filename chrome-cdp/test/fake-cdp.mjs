@@ -1,0 +1,176 @@
+// A fake Chrome DevTools endpoint, so the attach path can be tested without touching the
+// person's browser and without a single Allow dialog.
+//
+//   node fake-cdp.mjs <port> <mode> [logfile]
+//
+//   fast        answer immediately, and serve /json/version like a launched Chrome
+//   delay:<ms>  stay silent for <ms> first, the way Chrome does while its dialog is open
+//   never       accept the connection and never answer, the way an ignored dialog behaves
+//   inspect     like fast, but 404 on every HTTP path (the chrome://inspect shape)
+//
+// The logfile gets one JSON line per accepted websocket: that is the count of "clients",
+// which is the count of Allow dialogs a real Chrome would have shown.
+
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+const port = Number(process.argv[2] || 9391);
+const rawMode = process.argv[3] || 'fast';
+const logFile = process.argv[4] || '';
+const mode = rawMode.startsWith('delay:') ? 'delay' : rawMode;
+const delayMs = mode === 'delay' ? Number(rawMode.split(':')[1] || 3000) : 0;
+
+function log(obj) {
+  if (logFile) fs.appendFileSync(logFile, JSON.stringify(obj) + '\n');
+}
+
+let connections = 0;
+
+const pages = [
+  { targetId: 'PAGE-1', type: 'page', title: 'Fake page', url: 'https://example.com/dashboard' },
+  { targetId: 'PAGE-2', type: 'page', title: 'Other page', url: 'https://example.org/' },
+];
+
+function answer(msg) {
+  const { id, method, params } = msg;
+  switch (method) {
+    case 'Browser.getVersion':
+      return { id, result: { product: 'FakeChrome/158.0.0.0', protocolVersion: '1.3' } };
+    case 'Target.getTargets':
+      return { id, result: { targetInfos: pages } };
+    case 'Target.attachToTarget':
+      return { id, result: { sessionId: 'SESSION-1' } };
+    case 'Target.detachFromTarget':
+      return { id, result: {} };
+    case 'Target.createTarget':
+      return { id, result: { targetId: 'PAGE-NEW' } };
+    case 'Target.closeTarget':
+    case 'Target.activateTarget':
+      return { id, result: {} };
+    case 'Page.enable':
+    case 'Page.bringToFront':
+      return { id, result: {} };
+    case 'Page.captureScreenshot':
+      return { id, result: { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' } };
+    case 'Runtime.evaluate':
+      return { id, result: { result: { type: 'string', value: `echo:${params?.expression ?? ''}` } } };
+    default:
+      return { id, error: { code: -32601, message: `fake has no ${method}` } };
+  }
+}
+
+function sendFrame(sock, text) {
+  const payload = Buffer.from(text);
+  const len = payload.length;
+  let header;
+  if (len < 126) header = Buffer.from([0x81, len]);
+  else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  sock.write(Buffer.concat([header, payload]));
+}
+
+function readFrames(state, chunk) {
+  state.buf = Buffer.concat([state.buf, chunk]);
+  const out = [];
+  for (;;) {
+    const b = state.buf;
+    if (b.length < 2) break;
+    const op = b[0] & 0x0f;
+    const masked = (b[1] & 0x80) !== 0;
+    let len = b[1] & 0x7f;
+    let off = 2;
+    if (len === 126) {
+      if (b.length < 4) break;
+      len = b.readUInt16BE(2);
+      off = 4;
+    } else if (len === 127) {
+      if (b.length < 10) break;
+      len = Number(b.readBigUInt64BE(2));
+      off = 10;
+    }
+    let mask = null;
+    if (masked) {
+      if (b.length < off + 4) break;
+      mask = b.subarray(off, off + 4);
+      off += 4;
+    }
+    if (b.length < off + len) break;
+    const payload = Buffer.from(b.subarray(off, off + len));
+    if (mask) for (let i = 0; i < len; i++) payload[i] ^= mask[i % 4];
+    state.buf = b.subarray(off + len);
+    if (op === 0x8) out.push({ kind: 'close' });
+    else if (op === 0x1) out.push({ kind: 'text', data: payload.toString('utf8') });
+  }
+  return out;
+}
+
+const server = http.createServer((req, res) => {
+  if (mode !== 'inspect' && req.url === '/json/version') {
+    const body = JSON.stringify({
+      Browser: 'FakeChrome/158.0.0.0',
+      'Protocol-Version': '1.3',
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake-guid`,
+    });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(body);
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+server.on('upgrade', (req, socket) => {
+  const key = req.headers['sec-websocket-key'] || '';
+  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+
+  connections += 1;
+  log({ t: Date.now(), ev: 'connect', n: connections, url: req.url, mode: rawMode });
+  socket.__state = { buf: Buffer.alloc(0) };
+
+  socket.on('data', (chunk) => {
+    for (const frame of readFrames(socket.__state, chunk)) {
+      if (frame.kind !== 'text') continue;
+      let msg;
+      try {
+        msg = JSON.parse(frame.data);
+      } catch {
+        continue;
+      }
+      log({ t: Date.now(), ev: 'msg', method: msg.method, n: connections });
+      if (mode === 'never') continue;
+      const reply = () => {
+        if (socket.destroyed) return;
+        try {
+          sendFrame(socket, JSON.stringify(answer(msg)));
+        } catch {}
+      };
+      if (mode === 'delay') setTimeout(reply, delayMs);
+      else reply();
+    }
+  });
+
+  socket.on('error', () => {});
+  socket.on('close', () => log({ t: Date.now(), ev: 'close', n: connections }));
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(JSON.stringify({ listening: port, mode: rawMode, log: logFile }));
+});

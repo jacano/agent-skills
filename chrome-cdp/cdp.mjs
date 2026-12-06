@@ -6,69 +6,116 @@
  * queue and reads the reply. That is deliberate: Chrome arms remote debugging for one
  * external client, so the socket belongs to the daemon and to nothing else.
  *
- *   node chrome-cdp/cdp.mjs start            # attach once (idempotent)
- *   node chrome-cdp/cdp.mjs eval --url example.com "document.title"
- *   node chrome-cdp/cdp.mjs open https://example.com    # background tab, focus untouched
- *   node chrome-cdp/cdp.mjs stop
+ * This version also never *dials* — only `ensure` and `reconnect` ask the daemon to open a
+ * client, because every client is a fresh Allow dialog. `eval`, `open`, `shot` and the rest
+ * merely use whichever client is already attached, and fail with a clear reason when none
+ * is. A loop that repeats them therefore cannot turn into a loop of Chrome dialogs.
  *
- * Every command prints JSON on stdout and exits non-zero on failure.
+ *   node chrome-cdp/cdp.mjs ensure                 # attach once (idempotent)
+ *   node chrome-cdp/cdp.mjs eval --url example.com "document.title"
+ *   node chrome-cdp/cdp.mjs status
+ *   node chrome-cdp/cdp.mjs doctor                 # state, recent events, what to do next
+ *
+ * Every command prints JSON on stdout and exits non-zero on failure — except `ensure`,
+ * which exits 0 while Chrome is still showing the Allow dialog, because that is a state to
+ * wait in, not a command to repeat.
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const HOME = path.join(os.tmpdir(), 'chrome-cdp');
-const QUEUE = path.join(HOME, 'queue');
-const PIDFILE = path.join(HOME, 'daemon.pid');
-const LOG = path.join(HOME, 'daemon.log');
+import {
+  VERSION,
+  HOME,
+  QUEUE,
+  LOCK,
+  PIPE,
+  LOG,
+  ensureHome,
+  readJson,
+  readState,
+  readPid,
+  tailEvents,
+} from './cdp-paths.mjs';
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function alive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+/** Ask the daemon's pipe for its state. Its existence is the daemon's existence. */
+function pipeProbe(timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    let sock;
+    try {
+      sock = net.connect(PIPE);
+    } catch {
+      return resolve({ alive: false, state: null });
+    }
+    let data = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(v);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.on('data', (c) => (data += c));
+    sock.on('end', () => {
+      let st = null;
+      try {
+        st = JSON.parse(data);
+      } catch {}
+      finish({ alive: true, state: st });
+    });
+    sock.on('timeout', () => finish({ alive: true, state: null })); // alive, but wedged
+    sock.on('error', () => finish({ alive: false, state: null }));
+  });
 }
 
-function daemonPid() {
-  try {
-    const pid = Number(fs.readFileSync(PIDFILE, 'utf8'));
-    return pid && alive(pid) ? pid : null;
-  } catch {
-    return null;
-  }
+/** Start the daemon if it is not running. Detached, so it outlives this command. */
+function spawnDaemon() {
+  ensureHome();
+  const fd = fs.openSync(LOG, 'a');
+  const child = spawn(process.execPath, [path.join(HERE, 'cdp-daemon.mjs')], {
+    detached: true,
+    stdio: ['ignore', fd, fd],
+    windowsHide: true,
+  });
+  child.unref();
+  fs.closeSync(fd);
 }
 
-/** Ask the daemon to run one command. Resolves to {ok, result, error}. */
+/** Write one request into the daemon's queue and read the reply. */
 function call(cmd, args = {}, { waitMs = 60000 } = {}) {
-  // Fail in a millisecond when nothing is listening, rather than sitting on a deadline:
-  // the answer to "is there a daemon" is in the pid file, not in a timeout.
-  if (!daemonPid()) {
-    return { ok: false, error: 'no daemon is attached to Chrome; run: node chrome-cdp/cdp.mjs start' };
-  }
   fs.mkdirSync(QUEUE, { recursive: true });
   const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const reqFile = path.join(QUEUE, `${id}.req.json`);
   const resFile = path.join(QUEUE, `${id}.res.json`);
-  fs.writeFileSync(reqFile, JSON.stringify({ id, cmd, args }));
+  try {
+    fs.writeFileSync(reqFile, JSON.stringify({ id, cmd, args }));
+  } catch (e) {
+    return { ok: false, error: `cannot write to the daemon queue (${HOME}): ${e.message}` };
+  }
 
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     if (fs.existsSync(resFile)) {
-      const out = JSON.parse(fs.readFileSync(resFile, 'utf8'));
+      let out;
+      try {
+        out = JSON.parse(fs.readFileSync(resFile, 'utf8'));
+      } catch {
+        out = { ok: false, error: 'unreadable reply from the daemon' };
+      }
       try {
         fs.unlinkSync(resFile);
       } catch {}
       return out;
     }
-    // Synchronous sleep keeps this usable as a one-liner with no async plumbing.
     execSleep(120);
   }
   try {
@@ -90,36 +137,135 @@ function tailLog(lines = 12) {
   }
 }
 
-/** Start the daemon if it is not running, and wait until it answers. */
-function start() {
-  if (daemonPid()) {
-    const p = call('ping', {}, { waitMs: 5000 });
-    if (p.ok) return { ok: true, already: true, ...p.result };
+// ---------------------------------------------------------------------------
+// ensure — the only command that may create a client
+// ---------------------------------------------------------------------------
+
+async function ensure(waitMs = 12000) {
+  const started = Date.now();
+  const probe = await pipeProbe(800);
+
+  if (!probe.alive) {
+    spawnDaemon();
+  } else if (probe.state && ['disconnected', 'failed'].includes(probe.state.phase)) {
+    // The daemon survived, the socket did not. Ask it to dial: that is one new client, and
+    // therefore possibly one Allow dialog — which is the correct price for a new connection.
+    call('reconnect', {}, { waitMs: 8000 });
   }
 
-  fs.mkdirSync(HOME, { recursive: true });
-  const fd = fs.openSync(LOG, 'a');
-  const child = spawn(process.execPath, [path.join(HERE, 'cdp-daemon.mjs')], {
-    detached: true,
-    stdio: ['ignore', fd, fd],
-    windowsHide: true,
-  });
-  child.unref();
-  fs.closeSync(fd);
+  let announced = false;
+  let last = null;
+  const deadline = Date.now() + waitMs;
 
-  const deadline = Date.now() + 25000;
   while (Date.now() < deadline) {
-    execSleep(400);
-    const p = call('ping', {}, { waitMs: 1500 });
-    if (p.ok) return { ok: true, already: false, ...p.result };
-    const pid = daemonPid();
-    if (pid && !alive(pid)) break;
+    const st = readState();
+    if (st && st.phase !== last) last = st.phase;
+    if (st) {
+      if (st.phase === 'attached') {
+        return {
+          ok: true,
+          attached: true,
+          waiting: false,
+          port: st.port,
+          product: st.product,
+          protocol: st.protocol,
+          clients: st.clients,
+          waitedMs: Date.now() - started,
+          home: HOME,
+        };
+      }
+      if (st.phase === 'waiting' || st.phase === 'handshaking') {
+        if (!announced) {
+          announced = true;
+          process.stderr.write(
+            '[chrome-cdp] Chrome is asking to allow remote debugging. Click "Permitir"/"Allow" once:\n' +
+              '[chrome-cdp] the daemon is holding that socket open, so the click lands on it. Do not run this again.\n',
+          );
+        }
+      }
+      if (st.phase === 'failed') {
+        return {
+          ok: false,
+          attached: false,
+          waiting: false,
+          phase: st.phase,
+          error: st.lastError,
+          next:
+            'check that Chrome is running and that chrome://inspect/#remote-debugging has ' +
+            '"Allow remote debugging for this browser instance" checked',
+          home: HOME,
+        };
+      }
+    }
+    await sleep(120);
   }
-  return { ok: false, error: 'the daemon did not attach', log: tailLog() };
+
+  const st = readState();
+  if (st && st.phase === 'attached') {
+    return {
+      ok: true,
+      attached: true,
+      waiting: false,
+      port: st.port,
+      product: st.product,
+      protocol: st.protocol,
+      clients: st.clients,
+      waitedMs: Date.now() - started,
+      home: HOME,
+    };
+  }
+  if (st && (st.phase === 'waiting' || st.phase === 'handshaking')) {
+    return {
+      ok: true,
+      attached: false,
+      waiting: true,
+      phase: st.phase,
+      since: st.waitingSince,
+      hint:
+        'Chrome is still showing the Allow dialog. The daemon keeps that socket open: the ' +
+        'click attaches it, with no command to repeat. Tell the person once and move on.',
+      home: HOME,
+    };
+  }
+  return {
+    ok: false,
+    attached: false,
+    waiting: false,
+    phase: st?.phase ?? 'unknown',
+    error: st?.lastError || 'the daemon did not reach an attached state',
+    log: tailLog(),
+    home: HOME,
+  };
+}
+
+function stop() {
+  const probe = pipeProbe(800);
+  return probe.then(async (p) => {
+    if (!p.alive) {
+      try {
+        fs.unlinkSync(LOCK);
+      } catch {}
+      return { ok: true, stopped: false, note: 'no daemon running' };
+    }
+    const r = call('shutdown', {}, { waitMs: 4000 });
+    await sleep(300);
+    const after = await pipeProbe(500);
+    if (!after.alive) return { ok: true, stopped: true, reply: r };
+    const rec = readPid();
+    if (rec && rec.pid) {
+      try {
+        process.kill(rec.pid);
+      } catch {}
+      await sleep(300);
+      const final = await pipeProbe(400);
+      return { ok: true, stopped: !final.alive, killed: true, pid: rec.pid };
+    }
+    return { ok: false, stopped: false, error: 'the daemon would not stop and no pid was recorded' };
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Argument parsing: flags anywhere, the rest positional.
+// Arguments: flags anywhere, the rest positional.
 // ---------------------------------------------------------------------------
 
 function parse(argv) {
@@ -132,11 +278,54 @@ function parse(argv) {
       continue;
     }
     const name = a.slice(2);
-    if (['wait', 'foreground'].includes(name)) flags[name] = true;
+    if (['wait', 'foreground', 'force'].includes(name)) flags[name] = true;
     else flags[name] = argv[++i];
   }
   return { flags, rest };
 }
+
+function verdict(st, running) {
+  if (!running) {
+    return (
+      'no daemon is running. `ensure` starts one and dials Chrome — that dial is what can ' +
+      'show the Allow dialog, once.'
+    );
+  }
+  switch (st?.phase) {
+    case 'attached':
+      return `attached on port ${st.port} since ${st.attachedAt}. ${st.clients} client(s) dialled in total, one Allow dialog each; the current one is held open.`;
+    case 'waiting':
+    case 'handshaking':
+      return `Chrome has been showing the Allow dialog since ${st.waitingSince}. The socket is held open: click Permitir and it attaches by itself.`;
+    case 'connecting':
+      return 'dialling Chrome now.';
+    case 'disconnected':
+      return `Chrome closed the connection: ${st.lastError}. \`ensure\` re-dials once, which may show one new Allow dialog.`;
+    case 'failed':
+      return `attach failed: ${st.lastError}`;
+    case 'starting':
+      return 'the daemon is starting.';
+    default:
+      return `the daemon is ${st?.phase ?? 'in an unknown state'}.`;
+  }
+}
+
+async function doctor() {
+  const probe = await pipeProbe(1000);
+  const st = probe.state ?? readState();
+  const events = tailEvents(14);
+  return {
+    ok: !!probe.alive,
+    running: probe.alive,
+    state: st,
+    verdict: verdict(st, probe.alive),
+    recentEvents: events,
+    files: { home: HOME, state: readState() ? 'state.json' : 'missing', events: events.length },
+    log: tailLog(6),
+  };
+}
+
+// ---------------------------------------------------------------------------
 
 const { flags, rest } = parse(process.argv.slice(2));
 const cmd = rest[0];
@@ -148,33 +337,46 @@ switch (cmd) {
     out = {
       ok: true,
       usage: [
-        'start                              attach once (idempotent), or say why not',
-        'stop                               close the daemon deliberately',
+        'ensure [--timeout ms]              attach once (idempotent); the only command that dials',
+        'status                             the daemon\'s own state',
+        'doctor                             state, recent events, and what to do next',
+        'logs [n]                           the last n telemetry events (default 20)',
         'ping                               {port, product, protocol, pages}',
         'targets                            every page target: {id, title, url}',
         'eval [--url substr] [--target id] [--wait] [--timeout ms] <expression>',
-        'open <url> [--foreground]           background tab by default',
+        'open <url> [--foreground]          background tab by default',
         'close <targetId>',
-        'activate <targetId>                 brings a tab to the front',
+        'activate <targetId>                brings a tab to the front',
         'shot <file> [--url substr] [--target id]',
+        'reconnect [--force]                re-dial after Chrome closed the socket',
+        'stop                               close the daemon deliberately',
+        'probe                              what discovery sees, without spending the grant',
       ],
+      version: VERSION,
     };
     break;
 
   case 'start':
-    out = start();
+  case 'ensure':
+    out = await ensure(Number(flags.timeout || 12000));
     break;
 
-  case 'stop': {
-    const pid = daemonPid();
-    if (!pid) out = { ok: true, stopped: false, note: 'no daemon running' };
-    else {
-      try {
-        process.kill(pid);
-      } catch {}
-      execSleep(400);
-      out = { ok: true, stopped: true, pid };
-    }
+  case 'status': {
+    const probe = await pipeProbe(1000);
+    const st = probe.state ?? readState();
+    out = probe.alive
+      ? { ok: true, running: true, ...st, verdict: verdict(st, true) }
+      : { ok: false, running: false, state: st, verdict: verdict(st, false) };
+    break;
+  }
+
+  case 'doctor':
+    out = await doctor();
+    break;
+
+  case 'logs': {
+    const n = Number(rest[1] || 20);
+    out = { ok: true, events: tailEvents(Number.isFinite(n) ? n : 20) };
     break;
   }
 
@@ -184,6 +386,10 @@ switch (cmd) {
 
   case 'targets':
     out = call('targets');
+    break;
+
+  case 'reconnect':
+    out = call('reconnect', { force: !!flags.force }, { waitMs: 8000 });
     break;
 
   case 'eval': {
@@ -217,6 +423,16 @@ switch (cmd) {
   case 'shot':
     out = call('screenshot', { path: rest[1], url: flags.url, targetId: flags.target }, { waitMs: 120000 });
     break;
+
+  case 'stop':
+    out = await stop();
+    break;
+
+  case 'probe': {
+    const r = spawnSync(process.execPath, [path.join(HERE, 'cdp-daemon.mjs'), '--probe'], { encoding: 'utf8' });
+    out = { ok: r.status === 0, probe: (r.stdout || '').trim(), error: (r.stderr || '').trim() || undefined };
+    break;
+  }
 
   default:
     out = { ok: false, error: `unknown command "${cmd}"` };

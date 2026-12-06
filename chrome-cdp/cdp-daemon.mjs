@@ -1,53 +1,121 @@
 #!/usr/bin/env node
 /**
  * chrome-cdp daemon — holds the ONE external Chrome DevTools Protocol connection that
- * Chrome allows, and serves commands from a directory queue.
+ * Chrome grants, and keeps it for as long as the browser runs.
  *
- * Why a daemon: Chrome grants remote debugging to a single external client per armed
- * session. A short-lived script that opens the websocket, does its work and closes it
- * spends that grant, and the next connection hangs until a person re-arms the box in
- * chrome://inspect. So one process owns the socket for as long as the machine runs, and
- * everything else talks to it through files.
+ * The problem this version fixes is not the protocol, it is the grant. Chrome asks a
+ * person to allow remote debugging once per client, and every client that is dropped and
+ * re-created is another question. So this daemon:
  *
- * Why no dependencies: the queue protocol is JSON files, and Node 22+ has a global
- * WebSocket. Nothing to install, and the daemon can be started from any cwd.
- *
- * Protocol (both ends agree on the directory, see HOME below):
- *   <queue>/<id>.req.json  { "id": "x", "cmd": "eval", "args": { ... } }
- *   <queue>/<id>.res.json  { "id": "x", "ok": true, "result": ... }
- *                          { "id": "x", "ok": false, "error": "..." }
+ *   - is a singleton by construction (a named pipe two processes cannot both create),
+ *     not by a pid file that a temp cleaner can delete behind a live daemon;
+ *   - never abandons a socket that is still waiting for the Allow click: the client that
+ *     opened the dialog is the client that receives the grant, so the click lands even if
+ *     it comes a minute later;
+ *   - dials only when asked (start/ensure/reconnect). No command, and no retry inside a
+ *     command, ever opens a second client — which is what used to make Chrome ask again
+ *     and again;
+ *   - records every state transition in events.jsonl, so "it asked me again" has a
+ *     timestamp, a port, a client count and a reason instead of a shrug.
  *
  * Usage:  node chrome-cdp/cdp-daemon.mjs            # discover the port, attach, serve
  *         CDP_PORT=9333 node chrome-cdp/cdp-daemon.mjs
  *         node chrome-cdp/cdp-daemon.mjs --probe    # what discovery finds, then exit
+ *
+ * Environment:
+ *   CDP_PORT                 skip discovery, use this port
+ *   CDP_HOME                 state directory (tests)
+ *   CDP_ATTACH_WAIT_MS       how long a dial waits before reporting "waiting" (default 1500)
+ *   CDP_PROMPT_COOLDOWN_MS   refuse a re-dial this soon after a failed one (default 15000)
+ *   CDP_IDLE_EXIT_MS         exit after this long disconnected (default 30 min)
  */
 
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const HOME = path.join(os.tmpdir(), 'chrome-cdp');
-const QUEUE = path.join(HOME, 'queue');
-const PIDFILE = path.join(HOME, 'daemon.pid');
+import {
+  VERSION,
+  HOME,
+  QUEUE,
+  LOCK,
+  HEARTBEAT,
+  STATE,
+  EVENTS,
+  PIPE,
+  ensureHome,
+  readJson,
+  alive,
+} from './cdp-paths.mjs';
 
-// A websocket that will never open looks exactly like one that is slow to open, so every
-// attempt is bounded. Refused (no server) comes back in milliseconds; a hang means the
-// single client slot is taken.
-const ATTACH_TIMEOUT_MS = 6000;
+const ATTACH_WAIT_MS = Number(process.env.CDP_ATTACH_WAIT_MS || 1500);
+const PROMPT_COOLDOWN_MS = Number(process.env.CDP_PROMPT_COOLDOWN_MS || 15000);
+const IDLE_EXIT_MS = Number(process.env.CDP_IDLE_EXIT_MS || 30 * 60 * 1000);
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-let ws = null;
-let port = null;
-let seq = 0;
-const pending = new Map();
+// ---------------------------------------------------------------------------
+// State and telemetry
+// ---------------------------------------------------------------------------
+
+let state = {
+  version: VERSION,
+  pid: process.pid,
+  phase: 'starting',
+  port: null,
+  product: null,
+  protocol: null,
+  clients: 0,
+  startedAt: new Date().toISOString(),
+  attachedAt: null,
+  waitingSince: null,
+  lastError: null,
+};
+
+function writeState(patch = {}) {
+  state = { ...state, ...patch, pid: process.pid, version: VERSION, ts: new Date().toISOString() };
+  try {
+    fs.writeFileSync(STATE, JSON.stringify(state, null, 2));
+  } catch {}
+}
+
+/** Append one telemetry line. Rotates at 2 MB so a long-running daemon cannot fill a disk. */
+function ev(name, detail = {}) {
+  const line = JSON.stringify({ ts: new Date().toISOString(), ev: name, pid: process.pid, ...detail }) + '\n';
+  try {
+    const size = fs.existsSync(EVENTS) ? fs.statSync(EVENTS).size : 0;
+    if (size > 2 * 1024 * 1024) fs.renameSync(EVENTS, `${EVENTS}.1`);
+    fs.appendFileSync(EVENTS, line);
+  } catch {}
+}
+
+function publicState() {
+  return {
+    ok: true,
+    version: VERSION,
+    pid: process.pid,
+    phase: state.phase,
+    attached: state.phase === 'attached',
+    waiting: state.phase === 'waiting' || state.phase === 'handshaking',
+    port: state.port,
+    product: state.product,
+    protocol: state.protocol,
+    clients: state.clients,
+    pages: state.pages ?? null,
+    startedAt: state.startedAt,
+    attachedAt: state.attachedAt,
+    waitingSince: state.waitingSince,
+    lastError: state.lastError,
+    home: HOME,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Port discovery
 // ---------------------------------------------------------------------------
 
-/** Every TCP port a chrome process is listening on, newest Chrome first-class API. */
+/** Every TCP port a chrome process is listening on. Slow on Windows; last resort. */
 function chromeListenPorts() {
   try {
     if (process.platform === 'win32') {
@@ -64,7 +132,6 @@ function chromeListenPorts() {
       );
       return out.split(/\s+/).filter(Boolean).map(Number);
     }
-    // macOS and Linux
     const out = execFileSync('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8', timeout: 20000 });
     return [
       ...new Set(
@@ -82,18 +149,23 @@ function chromeListenPorts() {
 }
 
 /**
- * The port Chrome wrote down itself, in the profile's DevToolsActivePort file, first line.
- * Reading it costs nothing; every port guessed by scanning costs the one grant if it
- * happens to be the DevTools one, so these come first and are tried before the scan.
+ * The port Chrome wrote down itself, in the profile's DevToolsActivePort file, and the
+ * browser path that goes with it (line 2, e.g. /devtools/browser/<guid>). Reading it costs
+ * nothing; a scan guesses and every guess that lands on the DevTools port spends the grant,
+ * so these come first.
  */
-function declaredPorts() {
-  const home = os.homedir();
+function declaredEntries() {
+  const home = process.env.USERPROFILE || process.env.HOME || '';
   const files = [];
-  if (process.platform === 'win32') {
+  if (process.env.CDP_ACTIVE_PORT_FILE) {
+    // Tests, and a browser whose profile lives somewhere this function does not know.
+    files.push(process.env.CDP_ACTIVE_PORT_FILE);
+  } else if (process.platform === 'win32') {
     const local = process.env.LOCALAPPDATA;
     if (local) {
       files.push(path.join(local, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort'));
       files.push(path.join(local, 'Chromium', 'User Data', 'DevToolsActivePort'));
+      files.push(path.join(local, 'Microsoft', 'Edge', 'User Data', 'DevToolsActivePort'));
     }
   } else if (process.platform === 'darwin') {
     files.push(path.join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'DevToolsActivePort'));
@@ -101,14 +173,23 @@ function declaredPorts() {
     files.push(path.join(home, '.config', 'google-chrome', 'DevToolsActivePort'));
     files.push(path.join(home, '.config', 'chromium', 'DevToolsActivePort'));
   }
-  const ports = [];
+  const entries = [];
+  const seen = new Set();
   for (const file of files) {
     try {
-      const n = Number(fs.readFileSync(file, 'utf8').split('\n')[0].trim());
-      if (n > 0) ports.push(n);
+      const [first, second] = fs.readFileSync(file, 'utf8').split('\n');
+      const portNumber = Number((first || '').trim());
+      if (!(portNumber > 0) || seen.has(portNumber)) continue;
+      seen.add(portNumber);
+      const wsPath = (second || '').trim();
+      entries.push({ port: portNumber, path: wsPath.startsWith('/') ? wsPath : null });
     } catch {}
   }
-  return [...new Set(ports)];
+  return entries;
+}
+
+function declaredPorts() {
+  return declaredEntries().map((e) => e.port);
 }
 
 /** Is something listening there? A TCP connect spends nothing; a DevTools connect spends the grant. */
@@ -126,146 +207,263 @@ function tcpOpen(p) {
     };
     sock.once('connect', () => done(true));
     sock.once('error', () => done(false));
-    setTimeout(() => done(false), 1500);
+    setTimeout(() => done(false), 1200);
   });
 }
 
 /**
- * Open the browser websocket and answer Browser.getVersion, or explain why not.
- * The two failures are different and the difference is the whole diagnosis:
- *   refused -> that port is not a DevTools server (wrong port, or Chrome is gone)
- *   hung    -> the server is there, but it already has its one external client
- *
  * Two shapes of endpoint serve the same protocol:
  *   - a launched --remote-debugging-port answers HTTP /json/version with a websocket URL
  *     that carries a GUID; connect to exactly that URL.
- *   - the chrome://inspect box answers 404 to every HTTP path and only accepts the bare
- *     ws://host:port/devtools/browser. There is nothing to discover, so use it directly.
+ *   - the chrome://inspect box answers 404 to every HTTP path, so the URL comes from the
+ *     DevToolsActivePort file Chrome wrote (line 2), or, when that is missing, the bare
+ *     ws://host:port/devtools/browser.
  */
-async function browserWsUrl(p) {
+async function browserWsUrl(p, pathHint = null) {
   try {
-    const r = await fetch(`http://127.0.0.1:${p}/json/version`, { signal: AbortSignal.timeout(2500) });
+    const r = await fetch(`http://127.0.0.1:${p}/json/version`, { signal: AbortSignal.timeout(2000) });
     if (r.ok) {
       const body = await r.json();
       if (body && typeof body.webSocketDebuggerUrl === 'string') return body.webSocketDebuggerUrl;
     }
-  } catch {
-    // no HTTP surface: the inspect endpoint, or not a DevTools server at all
-  }
+  } catch {}
+  if (pathHint) return `ws://127.0.0.1:${p}${pathHint}`;
   return `ws://127.0.0.1:${p}/devtools/browser`;
 }
 
-async function probePort(p) {
-  const url = await browserWsUrl(p);
-  return new Promise((resolve) => {
-    let sock;
-    try {
-      sock = new WebSocket(url);
-    } catch (e) {
-      return resolve({ port: p, state: 'refused', detail: e.message });
-    }
+// ---------------------------------------------------------------------------
+// The connection
+// ---------------------------------------------------------------------------
+
+let ws = null;
+let port = null;
+let product = null;
+let protocol = null;
+let attached = false;
+let seq = 0;
+let clients = 0;
+let lastClientAt = 0;
+let lastFailure = null;
+let lastFailureKind = null;
+let lastFailureAt = 0;
+let lastCommandAt = Date.now();
+const pending = new Map();
+
+function waitingHint() {
+  return (
+    'Chrome is waiting for the person to allow remote debugging. The daemon is holding that ' +
+    'socket open, so the click will land on it: do not run start again, and do not open a ' +
+    'second client.'
+  );
+}
+
+/**
+ * Dial one port and find out what it is, without giving up on a socket that is merely
+ * unanswered. An open socket that has not answered Browser.getVersion yet is Chrome showing
+ * its Allow dialog; closing it there would throw away the grant the click is about to give.
+ */
+async function dial(p, pathHint = null) {
+  if (ws) return { ok: false, reason: 'waiting', port: p };
+
+  const url = await browserWsUrl(p, pathHint);
+  let sock;
+  try {
+    sock = new WebSocket(url);
+  } catch (e) {
+    return { ok: false, reason: 'refused', detail: e?.message || 'could not open a websocket' };
+  }
+
+  ws = sock;
+  clients += 1;
+  lastClientAt = Date.now();
+  ev('ws.connect', { port: p, clients, url });
+  writeState({ phase: 'connecting', port: p, clients, waitingSince: null, lastError: null });
+
+  const started = Date.now();
+
+  const outcome = await new Promise((resolve) => {
     let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
+    const settle = (v) => {
+      if (!settled) {
+        settled = true;
+        resolve(v);
+      }
     };
-    sock.onopen = () => {
-      const id = 1;
-      sock.onmessage = (ev) => {
-        let d;
-        try {
-          d = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        if (d.id !== id) return;
-        finish({ port: p, state: 'open', socket: sock, product: d.result?.product ?? '?' });
-      };
-      sock.send(JSON.stringify({ id, method: 'Browser.getVersion' }));
-    };
-    sock.onerror = () => finish({ port: p, state: 'refused' });
-    sock.onclose = () => finish({ port: p, state: 'refused' });
-    setTimeout(() => finish({ port: p, state: 'hung' }), ATTACH_TIMEOUT_MS);
+
+    sock.addEventListener('open', () => {
+      if (ws !== sock) return;
+      ev('ws.open', { port: p, ms: Date.now() - started });
+      writeState({ phase: 'handshaking', port: p });
+      try {
+        sock.send(JSON.stringify({ id: 1, method: 'Browser.getVersion' }));
+      } catch {}
+    });
+
+    sock.addEventListener('message', (m) => {
+      if (ws !== sock) return;
+      let d;
+      try {
+        d = JSON.parse(m.data);
+      } catch {
+        return;
+      }
+      if (!attached) {
+        if (d.id !== 1 || !d.result) return;
+        attached = true;
+        port = p;
+        product = d.result.product ?? null;
+        protocol = d.result.protocolVersion ?? null;
+        lastFailure = null;
+        writeState({
+          phase: 'attached',
+          port,
+          product,
+          protocol,
+          clients,
+          attachedAt: new Date().toISOString(),
+          waitingSince: null,
+          lastError: null,
+        });
+        ev('attach.ok', { port, product, protocol, totalMs: Date.now() - started, clients });
+        settle({ ok: true, port, product });
+        return;
+      }
+      if (!d.id) return;
+      const entry = pending.get(d.id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      pending.delete(d.id);
+      if (d.error) entry.reject(new Error(JSON.stringify(d.error)));
+      else entry.resolve(d.result);
+    });
+
+    sock.addEventListener('error', () => {
+      if (ws !== sock || attached) return;
+      ev('ws.error', { port: p });
+      settle({ ok: false, reason: 'refused', detail: 'the websocket was refused' });
+    });
+
+    sock.addEventListener('close', (e) => {
+      if (ws !== sock) return;
+      const wasAttached = attached;
+      onSocketClosed(e, p, wasAttached);
+      settle({
+        ok: false,
+        reason: wasAttached ? 'closed' : 'refused',
+        detail: `closed ${e?.code ?? '?'}${e?.reason ? ' ' + e.reason : ''}`,
+      });
+    });
+
+    setTimeout(() => {
+      if (settled || attached || ws !== sock) return;
+      // Chrome is showing its dialog and nobody has answered yet. Keep the socket: this is
+      // the client the grant will be handed to. Merely report the wait upward.
+      writeState({ phase: 'waiting', port: p, waitingSince: new Date().toISOString() });
+      ev('attach.waiting', { port: p, waitedMs: Date.now() - started });
+      settle({ ok: false, reason: 'waiting', port: p });
+    }, ATTACH_WAIT_MS);
   });
+
+  if (outcome.ok || outcome.reason === 'waiting') return outcome;
+
+  if (ws === sock) {
+    ws = null;
+    attached = false;
+    try {
+      sock.close();
+    } catch {}
+  }
+  return outcome;
+}
+
+/** The socket closed, before or after a successful attach. Say so once, and stop. */
+function onSocketClosed(e, p, wasAttached) {
+  ev('ws.close', { port: p, code: e?.code ?? null, reason: e?.reason || '', wasAttached, clients });
+  ws = null;
+  attached = false;
+  for (const entry of pending.values()) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error('the connection to Chrome closed'));
+  }
+  pending.clear();
+  lastFailure = wasAttached
+    ? `Chrome closed the debugging connection (code ${e?.code ?? '?'}) — it normally means Chrome restarted or the person took the permission back`
+    : `the connection was closed before Chrome answered (code ${e?.code ?? '?'})`;
+  lastFailureKind = wasAttached ? 'closed' : 'refused';
+  lastFailureAt = Date.now();
+  writeState({ phase: 'disconnected', lastError: lastFailure });
+  if (wasAttached) {
+    console.error(
+      '\n[chrome-cdp] Chrome closed the debugging connection. In the browser open\n' +
+        'chrome://inspect/#remote-debugging, uncheck "Allow remote debugging for this browser\n' +
+        'instance", wait a second, check it again, then run: node chrome-cdp/cdp.mjs ensure\n',
+    );
+  }
 }
 
 async function attach() {
+  if (attached) return { ok: true, already: true, port, product };
+  if (ws) return { ok: false, reason: 'waiting', port: state.port };
+
   const forced = Number(process.env.CDP_PORT || 0);
-  const candidates = forced ? [forced] : [...new Set([...declaredPorts(), ...chromeListenPorts()])];
-  if (!candidates.length) {
-    return { ok: false, reason: 'no-port', detail: 'No chrome process is listening on any TCP port.' };
+  let entries = forced ? [{ port: forced, path: null }] : declaredEntries();
+  let fromScan = false;
+  if (!entries.length) {
+    entries = chromeListenPorts().map((p) => ({ port: p, path: null }));
+    fromScan = true;
+  }
+  if (!entries.length) {
+    lastFailure = 'no Chrome process is listening on any TCP port';
+    lastFailureKind = 'refused';
+    writeState({ phase: 'failed', lastError: lastFailure });
+    ev('attach.fail', { reason: 'no-port' });
+    return { ok: false, reason: 'no-port', detail: lastFailure };
   }
 
-  const outcomes = [];
-  const details = [];
-  for (const p of candidates) {
-    const r = await probePort(p);
-    outcomes.push(r.state);
-    if (r.detail) details.push(`${p}: ${r.detail}`);
-    if (r.state === 'open') {
-      port = p;
-      ws = r.socket;
-      wireSocket();
-      return { ok: true, product: r.product };
+  ev('attach.begin', { candidates: entries.map((e) => e.port), fromScan, forced: !!forced });
+  writeState({ phase: 'connecting', candidates: entries.map((e) => e.port) });
+
+  const failures = [];
+  for (const entry of entries) {
+    if (fromScan && !(await tcpOpen(entry.port))) {
+      failures.push(`${entry.port}: nothing listening`);
+      continue;
     }
+    const r = await dial(entry.port, entry.path);
+    if (r.ok || r.reason === 'waiting') return r;
+    failures.push(`${entry.port}: ${r.detail || r.reason}`);
   }
 
-  if (outcomes.includes('hung')) {
-    return {
-      ok: false,
-      reason: 'hung',
-      detail:
-        'The DevTools server answered nothing. Chrome already has its one external client, ' +
-        'or the permission was never granted.',
-    };
-  }
-  return {
-    ok: false,
-    reason: 'refused',
-    detail:
-      'No listener on these ports speaks the DevTools protocol.' +
-      (details.length ? ` (${details.join('; ')})` : ''),
-  };
+  lastFailure =
+    'No listener on these ports speaks the DevTools protocol: ' + failures.join('; ');
+  lastFailureKind = 'refused';
+  lastFailureAt = Date.now();
+  writeState({ phase: 'failed', lastError: lastFailure });
+  ev('attach.fail', { reason: 'refused', failures });
+  return { ok: false, reason: 'refused', detail: lastFailure };
 }
 
-function wireSocket() {
-  ws.onmessage = (ev) => {
-    let d;
-    try {
-      d = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-    if (!d.id || !pending.has(d.id)) return;
-    const p = pending.get(d.id);
-    clearTimeout(p.timer);
-    pending.delete(d.id);
-    if (d.error) p.reject(new Error(JSON.stringify(d.error)));
-    else p.resolve(d.result);
-  };
-
-  // Do NOT reconnect. Reconnecting burns attempts against a grant that is already spent,
-  // and every failed attempt looks like another stuck attach. Say what to do and stop.
-  ws.onclose = () => {
-    console.error(
-      '\n[chrome-cdp] The connection to Chrome closed. Chrome allows one external client per armed\n' +
-        'session, and closing it consumes the grant. To restore it: in the browser open\n' +
-        'chrome://inspect/#remote-debugging, uncheck "Allow remote debugging for this browser\n' +
-        'instance", wait a second, check it again. Then start this daemon once more.\n',
-    );
-    ws = null;
-    cleanupPid();
-    process.exit(3);
-  };
+/** A re-dial is a new client and therefore a new Allow dialog; make the caller mean it. */
+async function reconnect({ force = false } = {}) {
+  if (attached) return { ok: true, already: true, port, product };
+  if (ws) return { ok: false, reason: 'waiting', port: state.port };
+  // Chrome closing an established socket is a restart, not a mistake: redial at once. A
+  // refused dial is different — repeating it in a loop is the behaviour that made Chrome
+  // ask again and again, so that one waits out the cooldown.
+  const since = lastFailureAt ? Date.now() - lastFailureAt : Infinity;
+  if (!force && lastFailureKind === 'refused' && since < PROMPT_COOLDOWN_MS) {
+    return { ok: false, reason: 'cooldown', retryInMs: PROMPT_COOLDOWN_MS - since, detail: lastFailure };
+  }
+  ev('reconnect', { force, lastFailureKind });
+  return attach();
 }
 
 // ---------------------------------------------------------------------------
-// Transport
+// Protocol helpers
 // ---------------------------------------------------------------------------
 
 function send(method, params = {}, sessionId, timeoutMs = 30000) {
-  if (!ws) return Promise.reject(new Error('not attached'));
+  if (!attached || !ws) return Promise.reject(new Error('not attached to Chrome'));
   const id = ++seq;
   const msg = { id, method, params };
   if (sessionId) msg.sessionId = sessionId;
@@ -274,18 +472,16 @@ function send(method, params = {}, sessionId, timeoutMs = 30000) {
       pending.delete(id);
       reject(new Error(`timeout: ${method}`));
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { resolve, reject, timer, method });
     ws.send(JSON.stringify(msg));
   });
 }
 
-/** Page targets, in the order Chrome lists them (most recently used first). */
 async function pages() {
   const { targetInfos } = await send('Target.getTargets');
   return targetInfos.filter((t) => t.type === 'page');
 }
 
-/** A target id from an explicit id, a url substring, or the first page. */
 async function pickTarget({ targetId, url } = {}) {
   if (targetId) return targetId;
   const list = await pages();
@@ -313,20 +509,30 @@ async function withSession(targetId, fn) {
 // ---------------------------------------------------------------------------
 
 const commands = {
+  async status() {
+    return publicState();
+  },
+
   async ping() {
+    if (!attached) return { ...publicState(), ok: false, hint: waitingHint() };
     const v = await send('Browser.getVersion');
     const list = await pages();
-    return { port, product: v.product, protocol: v.protocolVersion, pages: list.length };
+    state.pages = list.length;
+    return { port, product: v.product, protocol: v.protocolVersion, pages: list.length, phase: state.phase, clients };
   },
 
   async targets() {
     return (await pages()).map((t) => ({ id: t.targetId, title: t.title, url: t.url }));
   },
 
-  /**
-   * Open a tab. background: true keeps focus where the person left it — always use it
-   * unless the person has to look at the page.
-   */
+  async ensure() {
+    return reconnect({ force: false });
+  },
+
+  async reconnect(args = {}) {
+    return reconnect({ force: !!args.force });
+  },
+
   async open({ url, background = true }) {
     if (!url) throw new Error('open needs a url');
     const { targetId } = await send('Target.createTarget', { url, background });
@@ -345,10 +551,6 @@ const commands = {
     return { activated: targetId };
   },
 
-  /**
-   * Evaluate an expression in a page and return its value.
-   * wait: true polls until the value is truthy — the way to wait for a page to settle.
-   */
   async eval({ expression, targetId, url, wait = false, timeoutMs = 30000 }) {
     if (!expression) throw new Error('eval needs an expression');
     const id = await pickTarget({ targetId, url });
@@ -372,7 +574,6 @@ const commands = {
     });
   },
 
-  /** Screenshot a page to a file. Returns the path and its size. */
   async screenshot({ targetId, url, path: file, format = 'png' }) {
     if (!file) throw new Error('screenshot needs a path');
     const id = await pickTarget({ targetId, url });
@@ -386,7 +587,7 @@ const commands = {
       let data;
       try {
         ({ data } = await send('Page.captureScreenshot', { format }, sessionId, 15000));
-      } catch (first) {
+      } catch {
         await sleep(1000);
         ({ data } = await send('Page.captureScreenshot', { format }, sessionId, 15000));
       }
@@ -395,15 +596,45 @@ const commands = {
       return { path: path.resolve(file), bytes: fs.statSync(file).size, broughtToFront: true };
     });
   },
+
+  async shutdown() {
+    setTimeout(() => {
+      ev('daemon.stop', { reason: 'shutdown command' });
+      process.exit(0);
+    }, 150);
+    return { stopping: true, pid: process.pid };
+  },
 };
 
 // ---------------------------------------------------------------------------
-// Queue
+// The singleton, and the queue
 // ---------------------------------------------------------------------------
 
-function cleanupPid() {
+function listenPipe() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') {
+      try {
+        fs.unlinkSync(PIPE);
+      } catch {}
+    }
+    const server = net.createServer((sock) => {
+      let out = '';
+      try {
+        out = JSON.stringify(publicState()) + '\n';
+      } catch {}
+      sock.end(out);
+    });
+    server.once('error', (e) => resolve({ ok: false, code: e.code, detail: e.message }));
+    server.listen(PIPE, () => resolve({ ok: true, server }));
+  });
+}
+
+function cleanup() {
   try {
-    if (fs.existsSync(PIDFILE) && Number(fs.readFileSync(PIDFILE, 'utf8')) === process.pid) fs.unlinkSync(PIDFILE);
+    if (fs.existsSync(LOCK) && readJson(LOCK, {})?.pid === process.pid) fs.unlinkSync(LOCK);
+  } catch {}
+  try {
+    if (process.platform !== 'win32') fs.unlinkSync(PIPE);
   } catch {}
 }
 
@@ -426,27 +657,38 @@ async function serve() {
         fs.unlinkSync(reqFile);
       } catch {}
 
+      lastCommandAt = Date.now();
       const reply = { id: req.id, ok: false };
       try {
         const fn = commands[req.cmd];
         if (!fn) throw new Error(`unknown command "${req.cmd}"; known: ${Object.keys(commands).join(', ')}`);
         reply.result = await fn(req.args || {});
         reply.ok = true;
+        ev('cmd', { cmd: req.cmd });
       } catch (e) {
-        reply.error = e.message;
+        reply.error = e?.message || String(e);
+        if (req.cmd !== 'eval') ev('cmd.fail', { cmd: req.cmd, error: reply.error });
       }
-      fs.writeFileSync(path.join(QUEUE, `${req.id}.res.json`), JSON.stringify(reply, null, 2));
+      try {
+        fs.writeFileSync(path.join(QUEUE, `${req.id}.res.json`), JSON.stringify(reply, null, 2));
+      } catch {}
     }
 
-    await sleep(250);
+    // Nothing to drive and Chrome is gone: do not sit here as a zombie that blocks the next
+    // start with a live pipe. Exit and let the next ensure spawn a fresh daemon.
+    if (!attached && Date.now() - lastCommandAt > IDLE_EXIT_MS) {
+      ev('daemon.stop', { reason: 'idle' });
+      break;
+    }
+
+    await sleep(100);
   }
 }
 
 // ---------------------------------------------------------------------------
 
 async function main() {
-  // A missing global is the one failure that looks like a Chrome problem and is not. Say
-  // it once, before anything else tries to open a socket and reports "refused".
+  // A missing global is the one failure that looks like a Chrome problem and is not.
   if (typeof WebSocket !== 'function') {
     console.error(
       `[chrome-cdp] this Node is ${process.version}, and it has no WebSocket global.\n` +
@@ -458,12 +700,10 @@ async function main() {
 
   const probeOnly = process.argv.includes('--probe');
   const declared = process.env.CDP_PORT ? [] : declaredPorts();
-  const ports = process.env.CDP_PORT
-    ? [Number(process.env.CDP_PORT)]
-    : [...new Set([...declared, ...chromeListenPorts()])];
+  const ports = process.env.CDP_PORT ? [Number(process.env.CDP_PORT)] : [...new Set([...declared, ...chromeListenPorts()])];
 
   if (probeOnly) {
-    console.log(JSON.stringify({ ports }, null, 2));
+    console.log(JSON.stringify({ ports, home: HOME }, null, 2));
     if (!ports.length) {
       console.log('  no port: no chrome process is listening, or discovery cannot see it');
       return;
@@ -481,54 +721,58 @@ async function main() {
       return;
     }
     for (const p of ports) {
-      const r = await probePort(p);
-      console.log(`  ${p}: ${r.state}${r.product ? ' ' + r.product : ''}${r.detail ? ' — ' + r.detail : ''}`);
-      if (r.socket) try { r.socket.close(); } catch {}
+      console.log(`  ${p}: listening=${await tcpOpen(p)} (a DevTools probe here would be a client)`);
     }
     return;
   }
 
-  fs.mkdirSync(QUEUE, { recursive: true });
+  ensureHome();
 
-  // One daemon per machine.
-  if (fs.existsSync(PIDFILE)) {
-    const other = Number(fs.readFileSync(PIDFILE, 'utf8'));
-    let alive = false;
-    try {
-      process.kill(other, 0);
-      alive = true;
-    } catch {}
-    if (alive && other !== process.pid) {
-      console.log(`[chrome-cdp] already running as pid ${other}; not starting a second one`);
-      return;
-    }
+  const pipe = await listenPipe();
+  if (!pipe.ok) {
+    // Another daemon owns the pipe. Never a second client.
+    console.error(`[chrome-cdp] another daemon is already running (${pipe.code}); not starting a second one`);
+    process.exit(0);
   }
+
+  fs.writeFileSync(LOCK, JSON.stringify({ pid: process.pid, version: VERSION, startedAt: new Date().toISOString() }));
+  writeState({ phase: 'starting' });
+  ev('daemon.start', { version: VERSION, node: process.version });
 
   const r = await attach();
-  if (!r.ok) {
+  if (r.ok) {
+    console.log(`[chrome-cdp] attached on port ${r.port}: ${r.product ?? '?'}`);
+  } else if (r.reason === 'waiting') {
+    console.log('[chrome-cdp] Chrome is asking the person to allow remote debugging; holding the socket open');
+  } else {
     console.error(`[chrome-cdp] attach failed (${r.reason}): ${r.detail}`);
-    if (r.reason === 'hung') {
+    if (r.reason === 'refused') {
       console.error(
-        '[chrome-cdp] Fix, once, in the browser: chrome://inspect/#remote-debugging, uncheck\n' +
-          '"Allow remote debugging for this browser instance", wait a second, check it again.\n' +
-          'Then run this daemon once. It holds the connection from then on; nothing to re-accept.',
+        '[chrome-cdp] Check, once, in the browser: chrome://inspect/#remote-debugging →\n' +
+          '"Allow remote debugging for this browser instance". Then run ensure again.',
       );
     }
-    process.exit(2);
   }
 
-  fs.writeFileSync(PIDFILE, String(process.pid));
-  console.log(`[chrome-cdp] attached on port ${port}: ${r.product}`);
-  console.log(`[chrome-cdp] queue: ${QUEUE}`);
+  setInterval(() => {
+    try {
+      fs.writeFileSync(HEARTBEAT, String(Date.now()));
+    } catch {}
+    writeState({});
+  }, 2000);
 
   const bye = () => {
-    cleanupPid();
+    ev('daemon.stop', { reason: 'signal' });
+    cleanup();
     process.exit(0);
   };
   process.on('SIGINT', bye);
   process.on('SIGTERM', bye);
+  process.on('exit', cleanup);
 
   await serve();
+  cleanup();
+  process.exit(0);
 }
 
 main().catch((e) => {
