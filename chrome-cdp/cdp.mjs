@@ -317,6 +317,10 @@ async function doctor() {
   return {
     ok: !!probe.alive,
     running: probe.alive,
+    attached: !!st?.attached,
+    phase: st?.phase ?? null,
+    port: st?.port ?? null,
+    clients: st?.clients ?? null,
     state: st,
     verdict: verdict(st, probe.alive),
     recentEvents: events,
