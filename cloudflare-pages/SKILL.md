@@ -49,6 +49,7 @@ python cloudflare-pages/publish.py --dir docs --project my-site --dry-run       
 | `--password` | gate the site behind this password (set as a project **secret**) |
 | `--worker` | a custom gate worker, replacing `templates/_worker.js` |
 | `--dist` | scratch directory (default `.pages-dist`, and it should be git-ignored) |
+| `--branch` | the project's production branch when it is created (default `main`) |
 
 It copies the folder into a clean `dist/`, puts the worker at its root as `_worker.js`, creates
 the project if needed, sets `PORTAL_PASSWORD`, deploys, and prints the host it actually
