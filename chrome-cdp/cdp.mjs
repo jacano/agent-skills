@@ -35,9 +35,10 @@ import {
   PIPE,
   LOG,
   ensureHome,
-  readJson,
   readState,
   readPid,
+  alive,
+  heartbeatAge,
   tailEvents,
 } from './cdp-paths.mjs';
 
@@ -92,6 +93,17 @@ function spawnDaemon() {
 
 /** Write one request into the daemon's queue and read the reply. */
 function call(cmd, args = {}, { waitMs = 60000 } = {}) {
+  // No daemon means no reply, and waiting the full deadline for one is the difference
+  // between "wrong assumption, one line" and a minute of nothing. The pid and the
+  // heartbeat are both on disk, so the answer costs one read, not a probe.
+  const rec = readPid();
+  if (!rec || !alive(rec.pid) || heartbeatAge() > 15000) {
+    return {
+      ok: false,
+      error: 'no daemon is attached to Chrome; run: node chrome-cdp/cdp.mjs ensure',
+      attached: false,
+    };
+  }
   fs.mkdirSync(QUEUE, { recursive: true });
   const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const reqFile = path.join(QUEUE, `${id}.req.json`);
@@ -178,7 +190,7 @@ async function ensure(waitMs = 12000) {
         if (!announced) {
           announced = true;
           process.stderr.write(
-            '[chrome-cdp] Chrome is asking to allow remote debugging. Click "Permitir"/"Allow" once:\n' +
+            '[chrome-cdp] Chrome is asking to allow remote debugging. Click "Allow" once:\n' +
               '[chrome-cdp] the daemon is holding that socket open, so the click lands on it. Do not run this again.\n',
           );
         }
@@ -296,7 +308,7 @@ function verdict(st, running) {
       return `attached on port ${st.port} since ${st.attachedAt}. ${st.clients} client(s) dialled in total, one Allow dialog each; the current one is held open.`;
     case 'waiting':
     case 'handshaking':
-      return `Chrome has been showing the Allow dialog since ${st.waitingSince}. The socket is held open: click Permitir and it attaches by itself.`;
+      return `Chrome has been showing the Allow dialog since ${st.waitingSince}. The socket is held open: click Allow and it attaches by itself.`;
     case 'connecting':
       return 'dialling Chrome now.';
     case 'disconnected':

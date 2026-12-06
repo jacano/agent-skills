@@ -1,7 +1,7 @@
 ---
 name: chrome-cdp
 description: Drive the person's own Chrome — already signed in — over the DevTools protocol, and keep that one connection alive. Use when a task needs a page that only exists logged in in their browser, a tab they already have open, or a site that blocks a fresh automated browser.
-version: 2.0.1
+version: 2.0.2
 ---
 
 # chrome-cdp

@@ -164,11 +164,12 @@ def main() -> int:
         )
 
     if gated:
+        sink = "NUL" if os.name == "nt" else "/dev/null"
         print(
             "\ncheck it, from a shell:\n"
             f"  curl -I https://{host}                         # expect 401\n"
             f"  curl -I -u you:THE_PASSWORD https://{host}      # expect 200\n"
-            f"  curl -o NUL -w \"%{{http_code}}\" -u you:wrong https://{host}   # expect 401\n"
+            f"  curl -o {sink} -w \"%{{http_code}}\" -u you:wrong https://{host}   # expect 401\n"
         )
     else:
         print(f"\npublished without a gate: https://{host}\n")

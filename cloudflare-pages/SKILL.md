@@ -1,7 +1,7 @@
 ---
 name: cloudflare-pages
 description: Publish a static directory to Cloudflare Pages, optionally behind an HTTP basic-auth password checked at the edge. Use when a site, report or dashboard has to be reachable at a URL but not public, when an existing Pages site must be redeployed, or when a project needs a cleaner subdomain than the one Cloudflare handed out.
-version: 1.0.0
+version: 1.0.1
 ---
 
 # cloudflare-pages
