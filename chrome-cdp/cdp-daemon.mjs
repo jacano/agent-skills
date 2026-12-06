@@ -561,6 +561,10 @@ const commands = {
           'Runtime.evaluate',
           { expression, returnByValue: true, awaitPromise: true, userGesture: true },
           sessionId,
+          // A page expression can legitimately outlive the default: the caller's own
+          // deadline is the one that should decide, not an inner 30 s cap that turns a
+          // slow-but-correct script into a timeout.
+          Math.max(timeoutMs, 30000) + 5000,
         );
         if (r.exceptionDetails) {
           const d = r.exceptionDetails;

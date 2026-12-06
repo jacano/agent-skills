@@ -1,7 +1,7 @@
 ---
 name: chrome-cdp
 description: Drive the person's own Chrome — already signed in — over the DevTools protocol, and keep that one connection alive. Use when a task needs a page that only exists logged in in their browser, a tab they already have open, or a site that blocks a fresh automated browser.
-version: 2.0.0
+version: 2.0.1
 ---
 
 # chrome-cdp
@@ -32,6 +32,10 @@ Version 2.0.0 fixes all three: state lives in the per-user state directory and i
 cleaned; the singleton is a named pipe, which two processes cannot both create, so a second
 daemon exits instead of dialling; and a dial that has not been answered yet is **kept open**,
 not abandoned, so the click lands on the socket that asked for it.
+
+Version 2.0.1 is the first thing a real workload found: `eval --timeout` was a promise the
+protocol call did not keep, because the inner `Runtime.evaluate` kept its own 30 s cap. A
+script that paged 7,760 records of a signed-in console timed out with the answer half built.
 
 ## The one rule
 
@@ -97,8 +101,10 @@ That must print a URL. If it does, the machine is ready.
 not a command to repeat.
 
 `eval` is the whole DOM API and returns objects as JSON. `--wait` polls every 300 ms until the
-value is truthy, which is how a page is allowed to settle. Every command fails in about 40 ms
-when no daemon is attached, so a wrong assumption costs a line, not a timeout.
+value is truthy, which is how a page is allowed to settle. `--timeout` is the caller's own
+deadline, and the protocol call now waits as long as it says instead of topping out at 30 s.
+Every command fails in about 40 ms when no daemon is attached, so a wrong assumption costs a
+line, not a timeout.
 
 ## What the person sees, and when
 
@@ -148,6 +154,32 @@ node chrome-cdp/cdp.mjs eval --url example.com --wait --timeout 60000 "!!documen
 
 # close what you opened
 node chrome-cdp/cdp.mjs close <targetId>
+```
+
+## Reading what the page itself fetches
+
+A console or dashboard renders numbers it got as JSON, and that endpoint is better than the
+DOM: no pagination clicks, no formatting, every field. Call it from the page, so the session
+cookies ride along.
+
+```bash
+# the endpoint the page already called — list it, do not guess it
+node chrome-cdp/cdp.mjs eval --url example.com \
+  "JSON.stringify(performance.getEntriesByType('resource').map(e=>e.name).filter(n=>/api|graphql/i.test(n)))"
+
+# same-origin, or the API host the page calls: credentials travel with the request
+node chrome-cdp/cdp.mjs eval --url example.com \
+  "fetch('/api/v1/thing?limit=100',{credentials:'include'}).then(r=>r.json())"
+```
+
+Keep the answer small: aggregate in the page and return the aggregate. A list of thousands of
+rows will not survive the return trip, and a loop that pages through them will outlive one
+`eval` — keep the cursor and the running total on `window`, give each `eval` a time budget,
+and call it until it reports done.
+
+```bash
+# one eval = one time-boxed slice; window.__c survives between evals in the same tab
+node chrome-cdp/cdp.mjs eval "const until=Date.now()+15000; while(window.__c && Date.now()<until){ /* page, accumulate */ }"
 ```
 
 ## When it goes wrong
@@ -201,5 +233,10 @@ an endpoint that never answers, where three `ensure` calls produced **one** conn
 daemons racing, where two exited on the pipe and exactly one attached; a `/json/version` 404
 inspect-shaped endpoint, reached through the `DevToolsActivePort` path with its GUID. Against
 real Chrome 158 headless: attach, `ping`, `open`, `eval` on a live DOM, `shot`, `close`, and
-the reconnect after Chrome was killed and restarted (one new client, no cooldown). Not tested:
-macOS or Linux, an older Chrome, a managed browser, and a managed Edge or Brave.
+the reconnect after Chrome was killed and restarted (one new client, no cooldown).
+
+Against the person's own desktop Chrome 158, armed from `chrome://inspect`: one Allow dialog,
+clicked 21 s after the dial, `clients` 1, then a signed-in console read over the page's own
+`billing/usage` endpoint — 78 pages, 7,760 records, aggregated inside the page in time-boxed
+slices, with a second `eval` and a second `ensure` adding no dial. Not tested: macOS or Linux,
+an older Chrome, a managed browser, and a managed Edge or Brave.

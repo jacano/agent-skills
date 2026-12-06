@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 
 /** Per-user state directory. CDP_HOME overrides it, for tests. */
 export function stateHome() {
