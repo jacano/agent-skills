@@ -270,8 +270,11 @@ the reconnect after Chrome was killed and restarted (one new client, no cooldown
 
 `test/single-allow.test.mjs` counts dialogs against the fake: concurrent `ensure`s, Cancel,
 revocation, a Chrome restart, a stale `state.json`, `stop`, and (`CDP_SLOW=1`) a dialog left
-open for 320 s. 2.1.0 was also run against real Chrome 159 headless, which shows no dialog; that
-Cancel in the real dialog closes the socket the way the fake does is an assumption.
+open for 320 s. 2.1.0 was also run against real Chrome 159: headless, and the person's own desktop
+Chrome on Windows. There, one Allow served dozens of parallel `ensure`, `allowed` and `eval`
+calls on one socket; Cancel closed the socket, three more `ensure`s showed nothing, and
+`ensure --force` brought back one dialog. Taking the permission back while attached was only
+tested against the fake.
 
 ```bash
 node --test chrome-cdp/test/single-allow.test.mjs
