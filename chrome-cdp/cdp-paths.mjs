@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '2.0.2';
+export const VERSION = '2.1.0';
 
 /** Per-user state directory. CDP_HOME overrides it, for tests. */
 export function stateHome() {
@@ -34,8 +34,9 @@ export function stateHome() {
 export const HOME = stateHome();
 export const QUEUE = path.join(HOME, 'queue');
 export const LOCK = path.join(HOME, 'daemon.pid');
-export const HEARTBEAT = path.join(HOME, 'heartbeat');
 export const STATE = path.join(HOME, 'state.json');
+/** The browser run whose person said no, so that nothing asks them again by accident. */
+export const DECLINED = path.join(HOME, 'declined.json');
 export const EVENTS = path.join(HOME, 'events.jsonl');
 export const LOG = path.join(HOME, 'daemon.log');
 
@@ -61,7 +62,11 @@ export function readJson(file, fallback = null) {
   }
 }
 
-/** The daemon's last published state, or null when it never got that far. */
+/**
+ * The daemon's last published state, or null when it never got that far. It outlives the
+ * daemon — after a power cut it still says `attached` — so it is history, never proof of a
+ * grant. Proof comes from the pipe.
+ */
 export function readState() {
   return readJson(STATE, null);
 }
@@ -70,24 +75,6 @@ export function readState() {
 export function readPid() {
   const v = readJson(LOCK, null);
   return v && typeof v.pid === 'number' ? v : null;
-}
-
-export function alive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Milliseconds since the daemon last wrote its heartbeat, or Infinity. */
-export function heartbeatAge() {
-  try {
-    return Date.now() - Number(fs.readFileSync(HEARTBEAT, 'utf8'));
-  } catch {
-    return Infinity;
-  }
 }
 
 /** The last `n` telemetry events, newest last. */

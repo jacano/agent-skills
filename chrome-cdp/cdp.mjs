@@ -13,6 +13,7 @@
  *
  *   node chrome-cdp/cdp.mjs ensure                 # attach once (idempotent)
  *   node chrome-cdp/cdp.mjs eval --url example.com "document.title"
+ *   node chrome-cdp/cdp.mjs allowed                # is the grant alive? never prompts
  *   node chrome-cdp/cdp.mjs status
  *   node chrome-cdp/cdp.mjs doctor                 # state, recent events, what to do next
  *
@@ -34,11 +35,11 @@ import {
   LOCK,
   PIPE,
   LOG,
+  DECLINED,
   ensureHome,
   readState,
   readPid,
-  alive,
-  heartbeatAge,
+  readJson,
   tailEvents,
 } from './cdp-paths.mjs';
 
@@ -79,25 +80,25 @@ function pipeProbe(timeoutMs = 1200) {
 }
 
 /** Start the daemon if it is not running. Detached, so it outlives this command. */
-function spawnDaemon() {
+function spawnDaemon(force) {
   ensureHome();
   const fd = fs.openSync(LOG, 'a');
   const child = spawn(process.execPath, [path.join(HERE, 'cdp-daemon.mjs')], {
     detached: true,
     stdio: ['ignore', fd, fd],
     windowsHide: true,
+    env: { ...process.env, CDP_FORCE: force ? '1' : '' },
   });
   child.unref();
   fs.closeSync(fd);
 }
 
 /** Write one request into the daemon's queue and read the reply. */
-function call(cmd, args = {}, { waitMs = 60000 } = {}) {
+async function call(cmd, args = {}, { waitMs = 60000 } = {}) {
   // No daemon means no reply, and waiting the full deadline for one is the difference
-  // between "wrong assumption, one line" and a minute of nothing. The pid and the
-  // heartbeat are both on disk, so the answer costs one read, not a probe.
-  const rec = readPid();
-  if (!rec || !alive(rec.pid) || heartbeatAge() > 15000) {
+  // between "wrong assumption, one line" and a minute of nothing. Only the pipe knows: files
+  // outlive the daemon that wrote them, and a pid gets recycled.
+  if (!(await pipeProbe()).alive) {
     return {
       ok: false,
       error: 'no daemon is attached to Chrome; run: node chrome-cdp/cdp.mjs ensure',
@@ -128,17 +129,12 @@ function call(cmd, args = {}, { waitMs = 60000 } = {}) {
       } catch {}
       return out;
     }
-    execSleep(120);
+    await sleep(60);
   }
   try {
     fs.unlinkSync(reqFile);
   } catch {}
   return { ok: false, error: `the daemon did not answer "${cmd}" in ${waitMs} ms` };
-}
-
-function execSleep(ms) {
-  const shared = new SharedArrayBuffer(4);
-  Atomics.wait(new Int32Array(shared), 0, 0, ms);
 }
 
 function tailLog(lines = 12) {
@@ -153,25 +149,24 @@ function tailLog(lines = 12) {
 // ensure — the only command that may create a client
 // ---------------------------------------------------------------------------
 
-async function ensure(waitMs = 12000) {
+async function ensure(waitMs = 12000, force = false) {
   const started = Date.now();
-  const probe = await pipeProbe(800);
+  const probe = await pipeProbe();
 
   if (!probe.alive) {
-    spawnDaemon();
-  } else if (probe.state && ['disconnected', 'failed'].includes(probe.state.phase)) {
+    spawnDaemon(force);
+  } else if (probe.state && ['disconnected', 'failed', 'declined'].includes(probe.state.phase)) {
     // The daemon survived, the socket did not. Ask it to dial: that is one new client, and
     // therefore possibly one Allow dialog — which is the correct price for a new connection.
-    call('reconnect', {}, { waitMs: 8000 });
+    await call('reconnect', { force }, { waitMs: 8000 });
   }
 
   let announced = false;
-  let last = null;
   const deadline = Date.now() + waitMs;
 
   while (Date.now() < deadline) {
-    const st = readState();
-    if (st && st.phase !== last) last = st.phase;
+    // From the pipe, never from state.json: the file still says what a dead daemon last said.
+    const st = (await pipeProbe()).state;
     if (st) {
       if (st.phase === 'attached') {
         return {
@@ -195,6 +190,17 @@ async function ensure(waitMs = 12000) {
           );
         }
       }
+      if (st.phase === 'declined') {
+        return {
+          ok: false,
+          attached: false,
+          waiting: false,
+          phase: st.phase,
+          error: st.lastError,
+          next: 'do not retry. Ask the person; if they want it, run ensure --force once (one new dialog)',
+          home: HOME,
+        };
+      }
       if (st.phase === 'failed') {
         return {
           ok: false,
@@ -212,20 +218,7 @@ async function ensure(waitMs = 12000) {
     await sleep(120);
   }
 
-  const st = readState();
-  if (st && st.phase === 'attached') {
-    return {
-      ok: true,
-      attached: true,
-      waiting: false,
-      port: st.port,
-      product: st.product,
-      protocol: st.protocol,
-      clients: st.clients,
-      waitedMs: Date.now() - started,
-      home: HOME,
-    };
-  }
+  const st = (await pipeProbe()).state;
   if (st && (st.phase === 'waiting' || st.phase === 'handshaking')) {
     return {
       ok: true,
@@ -250,8 +243,27 @@ async function ensure(waitMs = 12000) {
   };
 }
 
-function stop() {
-  const probe = pipeProbe(800);
+/**
+ * Is remote debugging allowed right now? Chrome has no query for it and grants per socket, so
+ * the answer is a round trip over the socket the daemon already holds. It never dials.
+ */
+async function allowed() {
+  const { alive, state: st } = await pipeProbe();
+  const phase = alive ? (st?.phase ?? 'busy') : 'no-daemon';
+  if (phase === 'attached' && st.live) {
+    return { ok: true, allowed: true, phase, port: st.port, since: st.attachedAt, next: 'work; no ensure needed' };
+  }
+  const waiting = phase === 'waiting' || phase === 'handshaking';
+  const declined = phase === 'declined' || (!alive && !!readJson(DECLINED));
+  let next = 'run ensure once; Chrome will ask the person';
+  if (waiting) next = 'Chrome is showing the dialog. Tell the person once; do not run ensure';
+  else if (declined) next = 'the person said no. Ask them before running ensure --force; plain ensure only asks a new Chrome run';
+  else if (['attached', 'busy', 'starting', 'connecting'].includes(phase)) next = 'no answer yet; run allowed again in a moment, not ensure';
+  return { ok: false, allowed: false, waiting, declined, phase, next };
+}
+
+function stop(force) {
+  const probe = pipeProbe();
   return probe.then(async (p) => {
     if (!p.alive) {
       try {
@@ -259,9 +271,16 @@ function stop() {
       } catch {}
       return { ok: true, stopped: false, note: 'no daemon running' };
     }
-    const r = call('shutdown', {}, { waitMs: 4000 });
+    if (!force && (p.state?.attached || p.state?.waiting)) {
+      return {
+        ok: false,
+        stopped: false,
+        error: 'the daemon holds the grant, and stopping it means another Allow dialog; stop --force if that is intended',
+      };
+    }
+    const r = await call('shutdown', {}, { waitMs: 4000 });
     await sleep(300);
-    const after = await pipeProbe(500);
+    const after = await pipeProbe();
     if (!after.alive) return { ok: true, stopped: true, reply: r };
     const rec = readPid();
     if (rec && rec.pid) {
@@ -269,7 +288,7 @@ function stop() {
         process.kill(rec.pid);
       } catch {}
       await sleep(300);
-      const final = await pipeProbe(400);
+      const final = await pipeProbe();
       return { ok: true, stopped: !final.alive, killed: true, pid: rec.pid };
     }
     return { ok: false, stopped: false, error: 'the daemon would not stop and no pid was recorded' };
@@ -313,6 +332,8 @@ function verdict(st, running) {
       return 'dialling Chrome now.';
     case 'disconnected':
       return `Chrome closed the connection: ${st.lastError}. \`ensure\` re-dials once, which may show one new Allow dialog.`;
+    case 'declined':
+      return `${st.lastError}. Ask them; \`ensure --force\` shows one new dialog.`;
     case 'failed':
       return `attach failed: ${st.lastError}`;
     case 'starting':
@@ -329,8 +350,9 @@ async function doctor() {
   return {
     ok: !!probe.alive,
     running: probe.alive,
-    attached: !!st?.attached,
-    phase: st?.phase ?? null,
+    attached: probe.alive && !!st?.attached,
+    live: !!probe.state?.live,
+    phase: probe.alive ? (st?.phase ?? null) : 'no-daemon',
     port: st?.port ?? null,
     clients: st?.clients ?? null,
     state: st,
@@ -353,7 +375,8 @@ switch (cmd) {
     out = {
       ok: true,
       usage: [
-        'ensure [--timeout ms]              attach once (idempotent); the only command that dials',
+        'allowed                            is the grant alive? checked with Chrome, never prompts',
+        'ensure [--timeout ms] [--force]    attach once (idempotent); --force asks again after a no',
         'status                             the daemon\'s own state',
         'doctor                             state, recent events, and what to do next',
         'logs [n]                           the last n telemetry events (default 20)',
@@ -365,7 +388,7 @@ switch (cmd) {
         'activate <targetId>                brings a tab to the front',
         'shot <file> [--url substr] [--target id]',
         'reconnect [--force]                re-dial after Chrome closed the socket',
-        'stop                               close the daemon deliberately',
+        'stop [--force]                     close the daemon; --force when it holds a grant',
         'probe                              what discovery sees, without spending the grant',
       ],
       version: VERSION,
@@ -374,7 +397,11 @@ switch (cmd) {
 
   case 'start':
   case 'ensure':
-    out = await ensure(Number(flags.timeout || 12000));
+    out = await ensure(Number(flags.timeout || 12000), !!flags.force);
+    break;
+
+  case 'allowed':
+    out = await allowed();
     break;
 
   case 'status': {
@@ -382,7 +409,7 @@ switch (cmd) {
     const st = probe.state ?? readState();
     out = probe.alive
       ? { ok: true, running: true, ...st, verdict: verdict(st, true) }
-      : { ok: false, running: false, state: st, verdict: verdict(st, false) };
+      : { ok: false, running: false, lastState: st, verdict: verdict(st, false) };
     break;
   }
 
@@ -397,15 +424,15 @@ switch (cmd) {
   }
 
   case 'ping':
-    out = call('ping', {}, { waitMs: 6000 });
+    out = await call('ping', {}, { waitMs: 6000 });
     break;
 
   case 'targets':
-    out = call('targets');
+    out = await call('targets');
     break;
 
   case 'reconnect':
-    out = call('reconnect', { force: !!flags.force }, { waitMs: 8000 });
+    out = await call('reconnect', { force: !!flags.force }, { waitMs: 8000 });
     break;
 
   case 'eval': {
@@ -414,7 +441,7 @@ switch (cmd) {
       out = { ok: false, error: 'eval needs an expression' };
       break;
     }
-    out = call('eval', {
+    out = await call('eval', {
       expression,
       url: flags.url,
       targetId: flags.target,
@@ -425,23 +452,23 @@ switch (cmd) {
   }
 
   case 'open':
-    out = call('open', { url: rest[1], background: !flags.foreground });
+    out = await call('open', { url: rest[1], background: !flags.foreground });
     break;
 
   case 'close':
-    out = call('close', { targetId: rest[1] });
+    out = await call('close', { targetId: rest[1] });
     break;
 
   case 'activate':
-    out = call('activate', { targetId: rest[1] });
+    out = await call('activate', { targetId: rest[1] });
     break;
 
   case 'shot':
-    out = call('screenshot', { path: rest[1], url: flags.url, targetId: flags.target }, { waitMs: 120000 });
+    out = await call('screenshot', { path: rest[1], url: flags.url, targetId: flags.target }, { waitMs: 120000 });
     break;
 
   case 'stop':
-    out = await stop();
+    out = await stop(!!flags.force);
     break;
 
   case 'probe': {

@@ -15,6 +15,8 @@
  *   - dials only when asked (start/ensure/reconnect). No command, and no retry inside a
  *     command, ever opens a second client — which is what used to make Chrome ask again
  *     and again;
+ *   - remembers a no: when the person declines or revokes, that browser run is not asked
+ *     again unless the caller passes --force;
  *   - records every state transition in events.jsonl, so "it asked me again" has a
  *     timestamp, a port, a client count and a reason instead of a shrug.
  *
@@ -27,6 +29,7 @@
  *   CDP_HOME                 state directory (tests)
  *   CDP_ATTACH_WAIT_MS       how long a dial waits before reporting "waiting" (default 1500)
  *   CDP_PROMPT_COOLDOWN_MS   refuse a re-dial this soon after a failed one (default 15000)
+ *   CDP_FORCE                1 = ask even if the person declined in this browser run
  *   CDP_IDLE_EXIT_MS         exit after this long disconnected (default 30 min)
  */
 
@@ -40,13 +43,12 @@ import {
   HOME,
   QUEUE,
   LOCK,
-  HEARTBEAT,
+  DECLINED,
   STATE,
   EVENTS,
   PIPE,
   ensureHome,
   readJson,
-  alive,
 } from './cdp-paths.mjs';
 
 const ATTACH_WAIT_MS = Number(process.env.CDP_ATTACH_WAIT_MS || 1500);
@@ -192,6 +194,11 @@ function declaredPorts() {
   return declaredEntries().map((e) => e.port);
 }
 
+/** The browser run a websocket URL belongs to; Chrome mints a new GUID every time it starts. */
+function browserRun(url) {
+  return (url.match(/\/devtools\/browser\/([^/?#]+)/) || [])[1] ?? null;
+}
+
 /** Is something listening there? A TCP connect spends nothing; a DevTools connect spends the grant. */
 function tcpOpen(p) {
   return new Promise((resolve) => {
@@ -247,6 +254,8 @@ let lastFailure = null;
 let lastFailureKind = null;
 let lastFailureAt = 0;
 let lastCommandAt = Date.now();
+/** Settles once the last closed socket has been classified: declined, or Chrome gone. */
+let classified = Promise.resolve();
 const pending = new Map();
 
 function waitingHint() {
@@ -258,17 +267,40 @@ function waitingHint() {
 }
 
 /**
+ * Node's websocket gives up on an unanswered handshake after 300 s. Chrome does not answer the
+ * handshake until the person clicks, so that limit drops the socket their click belongs to.
+ * Node does not export undici's Agent, but the global dispatcher is one (or subclasses it).
+ */
+function patientOptions() {
+  try {
+    const Agent = globalThis[Symbol.for('undici.globalDispatcher.1')].constructor;
+    return { dispatcher: new Agent({ headersTimeout: 0, bodyTimeout: 0 }) };
+  } catch {
+    ev('dial.impatient', { node: process.version });
+    return undefined;
+  }
+}
+
+/**
  * Dial one port and find out what it is, without giving up on a socket that is merely
  * unanswered. An open socket that has not answered Browser.getVersion yet is Chrome showing
  * its Allow dialog; closing it there would throw away the grant the click is about to give.
  */
-async function dial(p, pathHint = null) {
+const DECLINED_TEXT =
+  'the person declined or revoked remote debugging in this Chrome run, so it was not asked again';
+
+async function dial(p, pathHint = null, force = false) {
   if (ws) return { ok: false, reason: 'waiting', port: p };
 
   const url = await browserWsUrl(p, pathHint);
+  const run = browserRun(url);
+  if (run && !force && readJson(DECLINED)?.run === run) {
+    ev('dial.withheld', { port: p, run });
+    return { ok: false, reason: 'declined', detail: DECLINED_TEXT };
+  }
   let sock;
   try {
-    sock = new WebSocket(url);
+    sock = new WebSocket(url, patientOptions());
   } catch (e) {
     return { ok: false, reason: 'refused', detail: e?.message || 'could not open a websocket' };
   }
@@ -314,6 +346,7 @@ async function dial(p, pathHint = null) {
         product = d.result.product ?? null;
         protocol = d.result.protocolVersion ?? null;
         lastFailure = null;
+        fs.rmSync(DECLINED, { force: true });
         writeState({
           phase: 'attached',
           port,
@@ -339,14 +372,13 @@ async function dial(p, pathHint = null) {
 
     sock.addEventListener('error', () => {
       if (ws !== sock || attached) return;
-      ev('ws.error', { port: p });
-      settle({ ok: false, reason: 'refused', detail: 'the websocket was refused' });
+      ev('ws.error', { port: p }); // `close` always follows, and settles
     });
 
     sock.addEventListener('close', (e) => {
       if (ws !== sock) return;
       const wasAttached = attached;
-      onSocketClosed(e, p, wasAttached);
+      onSocketClosed(e, p, wasAttached, run);
       settle({
         ok: false,
         reason: wasAttached ? 'closed' : 'refused',
@@ -377,7 +409,7 @@ async function dial(p, pathHint = null) {
 }
 
 /** The socket closed, before or after a successful attach. Say so once, and stop. */
-function onSocketClosed(e, p, wasAttached) {
+function onSocketClosed(e, p, wasAttached, run) {
   ev('ws.close', { port: p, code: e?.code ?? null, reason: e?.reason || '', wasAttached, clients });
   ws = null;
   attached = false;
@@ -392,6 +424,7 @@ function onSocketClosed(e, p, wasAttached) {
   lastFailureKind = wasAttached ? 'closed' : 'refused';
   lastFailureAt = Date.now();
   writeState({ phase: 'disconnected', lastError: lastFailure });
+  classified = classifyClose(p, run, wasAttached);
   if (wasAttached) {
     console.error(
       '\n[chrome-cdp] Chrome closed the debugging connection. In the browser open\n' +
@@ -401,7 +434,29 @@ function onSocketClosed(e, p, wasAttached) {
   }
 }
 
-async function attach() {
+/**
+ * A socket closed by a Chrome that is still listening was closed by the person: Cancel on the
+ * dialog, or the permission taken back. A Chrome that quit stops listening, and comes back
+ * under another GUID, so mistaking one for the other cannot block the next run.
+ */
+async function classifyClose(p, run, wasAttached) {
+  await sleep(400);
+  if (!(await tcpOpen(p))) {
+    lastFailureKind = 'closed';
+    return;
+  }
+  if (!run) return;
+  lastFailure = DECLINED_TEXT;
+  lastFailureKind = 'declined';
+  try {
+    fs.writeFileSync(DECLINED, JSON.stringify({ run, at: new Date().toISOString(), wasAttached }));
+  } catch {}
+  ev('attach.declined', { port: p, run, wasAttached });
+  if (!ws) writeState({ phase: 'declined', lastError: lastFailure });
+}
+
+async function attach({ force = false } = {}) {
+  await classified;
   if (attached) return { ok: true, already: true, port, product };
   if (ws) return { ok: false, reason: 'waiting', port: state.port };
 
@@ -424,19 +479,29 @@ async function attach() {
   writeState({ phase: 'connecting', candidates: entries.map((e) => e.port) });
 
   const failures = [];
+  let dialled = false;
   for (const entry of entries) {
-    if (fromScan && !(await tcpOpen(entry.port))) {
+    // A port file outlives its Chrome. Nothing listening means no dialog, and no client.
+    if (!(await tcpOpen(entry.port))) {
       failures.push(`${entry.port}: nothing listening`);
       continue;
     }
-    const r = await dial(entry.port, entry.path);
+    const r = await dial(entry.port, entry.path, force);
     if (r.ok || r.reason === 'waiting') return r;
+    await classified;
+    if (r.reason === 'declined' || lastFailureKind === 'declined') {
+      lastFailureKind = 'declined';
+      lastFailure = DECLINED_TEXT;
+      writeState({ phase: 'declined', port: entry.port, lastError: lastFailure });
+      return { ok: false, reason: 'declined', detail: lastFailure };
+    }
+    dialled = true;
     failures.push(`${entry.port}: ${r.detail || r.reason}`);
   }
 
   lastFailure =
     'No listener on these ports speaks the DevTools protocol: ' + failures.join('; ');
-  lastFailureKind = 'refused';
+  lastFailureKind = dialled ? 'refused' : 'closed';
   lastFailureAt = Date.now();
   writeState({ phase: 'failed', lastError: lastFailure });
   ev('attach.fail', { reason: 'refused', failures });
@@ -445,6 +510,7 @@ async function attach() {
 
 /** A re-dial is a new client and therefore a new Allow dialog; make the caller mean it. */
 async function reconnect({ force = false } = {}) {
+  await classified;
   if (attached) return { ok: true, already: true, port, product };
   if (ws) return { ok: false, reason: 'waiting', port: state.port };
   // Chrome closing an established socket is a restart, not a mistake: redial at once. A
@@ -455,7 +521,7 @@ async function reconnect({ force = false } = {}) {
     return { ok: false, reason: 'cooldown', retryInMs: PROMPT_COOLDOWN_MS - since, detail: lastFailure };
   }
   ev('reconnect', { force, lastFailureKind });
-  return attach();
+  return attach({ force });
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +529,7 @@ async function reconnect({ force = false } = {}) {
 // ---------------------------------------------------------------------------
 
 function send(method, params = {}, sessionId, timeoutMs = 30000) {
-  if (!attached || !ws) return Promise.reject(new Error('not attached to Chrome'));
+  if (!attached || !ws) return Promise.reject(new Error(notAttached()));
   const id = ++seq;
   const msg = { id, method, params };
   if (sessionId) msg.sessionId = sessionId;
@@ -475,6 +541,18 @@ function send(method, params = {}, sessionId, timeoutMs = 30000) {
     pending.set(id, { resolve, reject, timer, method });
     ws.send(JSON.stringify(msg));
   });
+}
+
+function notAttached() {
+  if (ws) return waitingHint();
+  if (state.phase === 'declined') return DECLINED_TEXT;
+  return `not attached to Chrome (${state.phase}); run ensure once`;
+}
+
+/** Ask Chrome something over the held socket: the only proof that the grant still stands. */
+async function isLive() {
+  if (!attached) return false;
+  return send('Browser.getVersion', {}, undefined, 500).then(() => true, () => false);
 }
 
 async function pages() {
@@ -514,7 +592,7 @@ const commands = {
   },
 
   async ping() {
-    if (!attached) return { ...publicState(), ok: false, hint: waitingHint() };
+    if (!attached) return { ...publicState(), ok: false, hint: notAttached() };
     const v = await send('Browser.getVersion');
     const list = await pages();
     state.pages = list.length;
@@ -614,19 +692,27 @@ const commands = {
 // The singleton, and the queue
 // ---------------------------------------------------------------------------
 
-function listenPipe() {
+async function listenPipe() {
+  // A unix socket is a file: unlinking it under a live daemon would let a second one start.
+  if (process.platform !== 'win32') {
+    const owned = await new Promise((resolve) => {
+      const sock = net.connect(PIPE);
+      sock.once('connect', () => resolve(true));
+      sock.once('error', () => resolve(false));
+      sock.once('connect', () => sock.destroy());
+    });
+    if (owned) return { ok: false, code: 'EADDRINUSE', detail: 'another daemon answers on the socket' };
+  }
   return new Promise((resolve) => {
     if (process.platform !== 'win32') {
       try {
         fs.unlinkSync(PIPE);
       } catch {}
     }
-    const server = net.createServer((sock) => {
-      let out = '';
-      try {
-        out = JSON.stringify(publicState()) + '\n';
-      } catch {}
-      sock.end(out);
+    const server = net.createServer(async (sock) => {
+      sock.on('error', () => {}); // a caller that hung up must not take the grant with it
+      const live = await isLive();
+      sock.end(JSON.stringify({ ...publicState(), live }) + '\n');
     });
     server.once('error', (e) => resolve({ ok: false, code: e.code, detail: e.message }));
     server.listen(PIPE, () => resolve({ ok: true, server }));
@@ -679,8 +765,9 @@ async function serve() {
     }
 
     // Nothing to drive and Chrome is gone: do not sit here as a zombie that blocks the next
-    // start with a live pipe. Exit and let the next ensure spawn a fresh daemon.
-    if (!attached && Date.now() - lastCommandAt > IDLE_EXIT_MS) {
+    // start with a live pipe. Exit and let the next ensure spawn a fresh daemon. A socket
+    // that is still waiting for the click is not nothing: leaving would waste the dialog.
+    if (!attached && !ws && Date.now() - lastCommandAt > IDLE_EXIT_MS) {
       ev('daemon.stop', { reason: 'idle' });
       break;
     }
@@ -732,6 +819,10 @@ async function main() {
 
   ensureHome();
 
+  // The process is the grant: an unexpected error is a line in the log, not a new dialog.
+  process.on('uncaughtException', (e) => ev('daemon.error', { error: e?.stack || String(e) }));
+  process.on('unhandledRejection', (e) => ev('daemon.error', { error: e?.stack || String(e) }));
+
   const pipe = await listenPipe();
   if (!pipe.ok) {
     // Another daemon owns the pipe. Never a second client.
@@ -743,7 +834,7 @@ async function main() {
   writeState({ phase: 'starting' });
   ev('daemon.start', { version: VERSION, node: process.version });
 
-  const r = await attach();
+  const r = await attach({ force: process.env.CDP_FORCE === '1' });
   if (r.ok) {
     console.log(`[chrome-cdp] attached on port ${r.port}: ${r.product ?? '?'}`);
   } else if (r.reason === 'waiting') {
@@ -758,12 +849,7 @@ async function main() {
     }
   }
 
-  setInterval(() => {
-    try {
-      fs.writeFileSync(HEARTBEAT, String(Date.now()));
-    } catch {}
-    writeState({});
-  }, 2000);
+  setInterval(() => writeState({}), 2000);
 
   const bye = () => {
     ev('daemon.stop', { reason: 'signal' });

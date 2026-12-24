@@ -1,11 +1,14 @@
 // A fake Chrome DevTools endpoint, so the attach path can be tested without touching the
 // person's browser and without a single Allow dialog.
 //
-//   node fake-cdp.mjs <port> <mode> [logfile]
+//   node fake-cdp.mjs <port> <mode> [logfile] [browser-guid]
 //
 //   fast        answer immediately, and serve /json/version like a launched Chrome
 //   delay:<ms>  stay silent for <ms> first, the way Chrome does while its dialog is open
 //   never       accept the connection and never answer, the way an ignored dialog behaves
+//   hold:<ms>   leave the handshake itself unanswered for <ms>: real Chrome's open dialog
+//   deny:<ms>   drop the unanswered handshake after <ms>: the person pressed Cancel
+//   revoke:<ms> attach, then drop the socket after <ms> while still listening
 //   inspect     like fast, but 404 on every HTTP path (the chrome://inspect shape)
 //
 // The logfile gets one JSON line per accepted websocket: that is the count of "clients",
@@ -20,8 +23,9 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const port = Number(process.argv[2] || 9391);
 const rawMode = process.argv[3] || 'fast';
 const logFile = process.argv[4] || '';
-const mode = rawMode.startsWith('delay:') ? 'delay' : rawMode;
-const delayMs = mode === 'delay' ? Number(rawMode.split(':')[1] || 3000) : 0;
+const guid = process.argv[5] || 'fake-guid';
+const mode = rawMode.split(':')[0];
+const delayMs = Number(rawMode.split(':')[1] || 3000);
 
 function log(obj) {
   if (logFile) fs.appendFileSync(logFile, JSON.stringify(obj) + '\n');
@@ -121,7 +125,7 @@ const server = http.createServer((req, res) => {
     const body = JSON.stringify({
       Browser: 'FakeChrome/158.0.0.0',
       'Protocol-Version': '1.3',
-      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/fake-guid`,
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/${guid}`,
     });
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(body);
@@ -134,12 +138,17 @@ const server = http.createServer((req, res) => {
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key'] || '';
   const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
-  socket.write(
-    'HTTP/1.1 101 Switching Protocols\r\n' +
-      'Upgrade: websocket\r\n' +
-      'Connection: Upgrade\r\n' +
-      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-  );
+  const grant = () =>
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+  if (mode === 'deny') setTimeout(() => socket.destroy(), delayMs);
+  else if (mode === 'hold') setTimeout(grant, delayMs);
+  else grant();
+  if (mode === 'revoke') setTimeout(() => socket.destroy(), delayMs);
 
   connections += 1;
   log({ t: Date.now(), ev: 'connect', n: connections, url: req.url, mode: rawMode });
