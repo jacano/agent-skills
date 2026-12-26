@@ -12,6 +12,10 @@ PORTAL_PASSWORD secret, deploy, and read back the host it actually deployed to.
 The password never enters the repository: it becomes a Pages project secret, and the worker
 reads it as env.PORTAL_PASSWORD. With the secret missing the worker answers 503 and serves
 nothing, so a half-configured deploy cannot leak the site.
+
+The default gate worker also accepts signed expiring links made by link.py:
+
+    PORTAL_PASSWORD=... python link.py --url https://my-site.pages.dev --days 30
 """
 
 from __future__ import annotations
@@ -170,6 +174,8 @@ def main() -> int:
             f"  curl -I https://{host}                         # expect 401\n"
             f"  curl -I -u you:THE_PASSWORD https://{host}      # expect 200\n"
             f"  curl -o {sink} -w \"%{{http_code}}\" -u you:wrong https://{host}   # expect 401\n"
+            f"  # signed one-click link:\n"
+            f"  python cloudflare-pages/link.py --url https://{host} --days 30\n"
         )
     else:
         print(f"\npublished without a gate: https://{host}\n")
