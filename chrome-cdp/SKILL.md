@@ -119,6 +119,7 @@ That must print a URL. If it does, the machine is ready.
 | `targets` | every page target: `{id, title, url}` |
 | `open <url> [--foreground]` | `{targetId}`; background by default, focus untouched |
 | `eval [--url substr] [--target id] [--wait] [--timeout ms] <expr>` | the expression's value |
+| `setFile --selector "css" [--url substr] [--target id] <file...>` | point a file input at local files (`DOM.setFileInputFiles`); `{nodeId, selector, files}` |
 | `close <targetId>` | `{closed}` |
 | `activate <targetId>` | bring a tab to the front (their screen) |
 | `shot <file> [--url substr]` | `{path, bytes}`; brings the tab forward to render it |
@@ -174,6 +175,25 @@ node chrome-cdp/cdp.mjs logs 50        # pipe to jq: .[] | select(.ev=="ws.conne
 ## Recipes
 
 ```bash
+# hand a file to an upload form without a native dialog
+node chrome-cdp/cdp.mjs setFile --url studio.youtube.com \
+  --selector 'input[type=file]' "/abs/path/video.mp4"
+```
+
+`setFile` is the only way local bytes reach a page on a site that blocks the local
+host: it makes Chrome itself read the file, so no fetch, no CORS, no Private Network
+Access preflight. It fires no `change` event — dispatch one if the page's own handler
+is what starts the upload:
+
+```bash
+node chrome-cdp/cdp.mjs eval --url studio.youtube.com \
+  "(el => el.dispatchEvent(new Event('change', {bubbles: true})))(document.querySelector('input[type=file]'))"
+```
+
+Then read `input.files.length` to confirm Chrome took it; a picker that re-renders
+replaces the node, so re-select before checking.
+
+```bash
 # read a page they are already signed in to
 node chrome-cdp/cdp.mjs ensure
 node chrome-cdp/cdp.mjs open "https://example.com/dashboard"
@@ -193,6 +213,16 @@ node chrome-cdp/cdp.mjs close <targetId>
 A console or dashboard renders numbers it got as JSON, and that endpoint is better than the
 DOM: no pagination clicks, no formatting, every field. Call it from the page, so the session
 cookies ride along.
+
+What you cannot do from that page is fetch **your own machine**. A page on a real site is
+blocked from `http://127.0.0.1` by its CSP `connect-src` and by Private Network Access, and
+the block is silent: `fetch()` neither resolves nor rejects, so an `eval` that awaits it
+burns its whole deadline and reports a timeout. Adding CORS headers to a local server does
+not change it. When the task is "give this page a file", use `setFile`; a local HTTP server
+is only worth it for something the page cannot otherwise reach.
+
+A background tab is not being laid out, so `innerText` on it is `""` while `textContent` is
+correct. A scrape that comes back empty is usually this, not a missing element.
 
 ```bash
 # the endpoint the page already called — list it, do not guess it
@@ -229,6 +259,8 @@ node chrome-cdp/cdp.mjs eval "const until=Date.now()+15000; while(window.__c && 
 | The box cannot be checked | The browser is managed, and a policy forbids remote debugging (`RemoteDebuggingAllowed`) | Only a separate Chrome with `--remote-debugging-port` and its own `--user-data-dir` gets round it, and it will not carry their session. |
 | No **Remote debugging** page at all | An older Chrome | `--remote-debugging-port=9222` works, but it means closing Chrome and losing the running session. |
 | They browse in Edge, Brave or Chromium | Discovery reads Chrome's profile paths | Create a `DevToolsActivePort`-shaped file, or read the port from their own `edge://inspect` and pass `CDP_PORT=<port>`. |
+| A `fetch()` to `127.0.0.1` from the page never settles | CSP `connect-src` / Private Network Access, blocked silently | Not a network bug: use `setFile` for files, or return the data another way. |
+| `innerText` is `""` on a tab you opened | Background tabs are not laid out | Use `textContent`, or `shot` (which brings it forward). |
 
 ## What not to reach for
 

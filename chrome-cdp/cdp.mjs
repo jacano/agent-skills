@@ -455,6 +455,22 @@ switch (cmd) {
     out = await call('open', { url: rest[1], background: !flags.foreground });
     break;
 
+  case 'setFile': {
+    const selector = flags.selector;
+    const files = rest.slice(1);
+    if (!selector || !files.length) {
+      out = { ok: false, error: 'setFile needs --selector "css" and one or more file paths' };
+      break;
+    }
+    out = await call('setFile', {
+      selector,
+      files,
+      url: flags.url,
+      targetId: flags.target,
+    });
+    break;
+  }
+
   case 'close':
     out = await call('close', { targetId: rest[1] });
     break;

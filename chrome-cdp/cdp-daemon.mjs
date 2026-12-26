@@ -656,6 +656,26 @@ const commands = {
     });
   },
 
+  /**
+   * Point a file input at local files with DOM.setFileInputFiles — the protocol's own
+   * way of filling a picker, so a page that blocks fetches to the local host (CSP,
+   * Private Network Access) can still be handed a file without a native dialog.
+   */
+  async setFile({ targetId, url, selector, files }) {
+    if (!selector) throw new Error('setFile needs a selector');
+    const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+    if (!list.length) throw new Error('setFile needs at least one file path');
+    const id = await pickTarget({ targetId, url });
+    return withSession(id, async (sessionId) => {
+      await send('DOM.enable', {}, sessionId);
+      const doc = await send('DOM.getDocument', { depth: -1, pierce: true }, sessionId);
+      const found = await send('DOM.querySelector', { nodeId: doc.root.nodeId, selector }, sessionId);
+      if (!found?.nodeId) throw new Error(`no element matches ${selector}`);
+      await send('DOM.setFileInputFiles', { nodeId: found.nodeId, files: list }, sessionId);
+      return { nodeId: found.nodeId, selector, files: list };
+    });
+  },
+
   async screenshot({ targetId, url, path: file, format = 'png' }) {
     if (!file) throw new Error('screenshot needs a path');
     const id = await pickTarget({ targetId, url });
