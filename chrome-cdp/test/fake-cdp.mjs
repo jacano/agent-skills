@@ -60,39 +60,34 @@ function answer(msg) {
       if (at >= 0) pages.splice(at, 1);
       return { id, result: {} };
     }
-    case 'Target.activateTarget':
-      return { id, result: {} };
-    case 'Page.enable':
-    case 'Page.bringToFront':
-      return { id, result: {} };
-    case 'Page.captureScreenshot':
-      return { id, result: { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' } };
     case 'Runtime.evaluate': {
-      const expression = params?.expression ?? '';
-      // `type` checks that its focus expression returned 'ok' before inserting text.
-      const value = expression.includes('el.focus()') ? 'ok' : `echo:${expression}`;
-      return { id, result: { result: { type: 'string', value } } };
+      const { expression, throwOnSideEffect } = params;
+      if (throwOnSideEffect && expression.includes('click()')) {
+        const description = 'EvalError: Possible side-effect in debug-evaluate';
+        return { id, result: { result: {}, exceptionDetails: { exception: { description } } } };
+      }
+      const page = { title: 'Fake', url: 'https://example.com/', ready: true, text: 'Hello' };
+      return { id, result: { result: { value: expression.includes('innerText') ? page : `echo:${expression}` } } };
     }
-    case 'Input.insertText':
-    case 'Input.dispatchDragEvent':
-    case 'DOM.enable':
-    case 'DOM.setFileInputFiles':
-      return { id, result: {} };
-    case 'DOM.getDocument':
-      return { id, result: { root: { nodeId: 1 } } };
-    case 'DOM.querySelector':
-      return { id, result: { nodeId: 2 } };
-    case 'Storage.getCookies':
+    case 'Storage.getCookies': {
+      const c = { path: '/', expires: 2000000000.5, httpOnly: true, secure: true };
       return {
         id,
         result: {
           cookies: [
-            { name: 'sid', value: 'S3CRET', domain: '.example.com', path: '/', expires: 2000000000, httpOnly: true, secure: true },
-            { name: 'theme', value: 'dark', domain: 'example.com', path: '/', expires: -1, httpOnly: false, secure: false },
-            { name: 'other', value: 'nope', domain: '.example.org', path: '/', expires: 1900000000, httpOnly: false, secure: true },
+            { ...c, name: 'sid', value: 'S3CRET', domain: '.example.com' },
+            { ...c, name: 'here', value: 'x', domain: 'app.example.com', expires: -1, httpOnly: false },
+            { ...c, name: 'parentonly', value: 'x', domain: 'example.com' },
+            { ...c, name: 'other', value: 'x', domain: '.ample.com' },
           ],
         },
       };
+    }
+    case 'Network.enable':
+    case 'Page.navigate':
+      return { id, result: {} };
+    case 'Network.getResponseBody':
+      return { id, result: { body: '{"total":7}', base64Encoded: false } };
     default:
       return { id, error: { code: -32601, message: `fake has no ${method}` } };
   }
@@ -195,12 +190,19 @@ server.on('upgrade', (req, socket) => {
       } catch {
         continue;
       }
-      log({ t: Date.now(), ev: 'msg', method: msg.method, n: connections });
+      log({ t: Date.now(), ev: 'msg', method: msg.method, params: msg.params, n: connections });
       if (mode === 'never') continue;
       const reply = () => {
         if (socket.destroyed) return;
         try {
           sendFrame(socket, JSON.stringify(answer(msg)));
+          if (msg.method === 'Page.navigate') {
+            const event = (method, params) => sendFrame(socket, JSON.stringify({ method, sessionId: msg.sessionId, params }));
+            const request = { url: 'https://api.example.com/v1/items?token=S3CRET', method: 'GET', headers: {} };
+            event('Network.requestWillBeSent', { requestId: 'R1', type: 'Fetch', request });
+            event('Network.requestWillBeSent', { requestId: 'R2', type: 'Image', request });
+            event('Network.responseReceived', { requestId: 'R1', response: { status: 200, mimeType: 'application/json', headers: {} } });
+          }
         } catch {}
       };
       if (mode === 'delay') setTimeout(reply, delayMs);
