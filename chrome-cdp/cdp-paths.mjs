@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '2.1.0';
+export const VERSION = '3.0.0';
 
 /** Per-user state directory. CDP_HOME overrides it, for tests. */
 export function stateHome() {
@@ -37,6 +37,8 @@ export const LOCK = path.join(HOME, 'daemon.pid');
 export const STATE = path.join(HOME, 'state.json');
 /** The browser run whose person said no, so that nothing asks them again by accident. */
 export const DECLINED = path.join(HOME, 'declined.json');
+/** The tabs this skill opened, by target id: the only ones a write may touch or a close may end. */
+export const SCRATCH = path.join(HOME, 'scratch.json');
 export const EVENTS = path.join(HOME, 'events.jsonl');
 export const LOG = path.join(HOME, 'daemon.log');
 

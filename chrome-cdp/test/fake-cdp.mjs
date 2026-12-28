@@ -32,6 +32,7 @@ function log(obj) {
 }
 
 let connections = 0;
+let created = 0;
 
 const pages = [
   { targetId: 'PAGE-1', type: 'page', title: 'Fake page', url: 'https://example.com/dashboard' },
@@ -49,9 +50,16 @@ function answer(msg) {
       return { id, result: { sessionId: 'SESSION-1' } };
     case 'Target.detachFromTarget':
       return { id, result: {} };
-    case 'Target.createTarget':
-      return { id, result: { targetId: 'PAGE-NEW' } };
-    case 'Target.closeTarget':
+    case 'Target.createTarget': {
+      const targetId = `PAGE-NEW-${++created}`;
+      pages.push({ targetId, type: 'page', title: 'Scratch tab', url: params?.url || 'about:blank' });
+      return { id, result: { targetId } };
+    }
+    case 'Target.closeTarget': {
+      const at = pages.findIndex((p) => p.targetId === params?.targetId);
+      if (at >= 0) pages.splice(at, 1);
+      return { id, result: {} };
+    }
     case 'Target.activateTarget':
       return { id, result: {} };
     case 'Page.enable':
@@ -59,8 +67,32 @@ function answer(msg) {
       return { id, result: {} };
     case 'Page.captureScreenshot':
       return { id, result: { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' } };
-    case 'Runtime.evaluate':
-      return { id, result: { result: { type: 'string', value: `echo:${params?.expression ?? ''}` } } };
+    case 'Runtime.evaluate': {
+      const expression = params?.expression ?? '';
+      // `type` checks that its focus expression returned 'ok' before inserting text.
+      const value = expression.includes('el.focus()') ? 'ok' : `echo:${expression}`;
+      return { id, result: { result: { type: 'string', value } } };
+    }
+    case 'Input.insertText':
+    case 'Input.dispatchDragEvent':
+    case 'DOM.enable':
+    case 'DOM.setFileInputFiles':
+      return { id, result: {} };
+    case 'DOM.getDocument':
+      return { id, result: { root: { nodeId: 1 } } };
+    case 'DOM.querySelector':
+      return { id, result: { nodeId: 2 } };
+    case 'Storage.getCookies':
+      return {
+        id,
+        result: {
+          cookies: [
+            { name: 'sid', value: 'S3CRET', domain: '.example.com', path: '/', expires: 2000000000, httpOnly: true, secure: true },
+            { name: 'theme', value: 'dark', domain: 'example.com', path: '/', expires: -1, httpOnly: false, secure: false },
+            { name: 'other', value: 'nope', domain: '.example.org', path: '/', expires: 1900000000, httpOnly: false, secure: true },
+          ],
+        },
+      };
     default:
       return { id, error: { code: -32601, message: `fake has no ${method}` } };
   }

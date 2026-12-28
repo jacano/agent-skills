@@ -44,6 +44,7 @@ import {
   QUEUE,
   LOCK,
   DECLINED,
+  SCRATCH,
   STATE,
   EVENTS,
   PIPE,
@@ -583,6 +584,67 @@ async function withSession(targetId, fn) {
 }
 
 // ---------------------------------------------------------------------------
+// Scratch tabs: theirs are read, these are worked in — and closed
+// ---------------------------------------------------------------------------
+
+/**
+ * Expressions that do not read: the ways an eval changes the page under the person. A
+ * guardrail, not a sandbox — eval runs arbitrary JS — but it catches the reflex to "just
+ * click it" or "just navigate there" while the tab belongs to them.
+ */
+const WRITE_PATTERNS = [
+  [/\blocation\s*\.\s*(?:href|search|hash|pathname)\s*=(?!=)/, 'change the address'],
+  [/\blocation\s*=(?!=)/, 'change the address'],
+  [/\blocation\s*\.\s*(?:assign|replace)\s*\(/, 'navigate'],
+  [/\bwindow\s*\.\s*open\s*\(/, 'open a window'],
+  [/\bhistory\s*\.\s*(?:pushState|replaceState|back|forward|go)\s*\(/, 'change the history'],
+  [/\bdocument\s*\.\s*write(?:ln)?\s*\(/, 'rewrite the document'],
+  [/\.\s*submit\s*\(/, 'submit a form'],
+  [/\.\s*click\s*\(/, 'click an element'],
+  [/\bmethod\s*:\s*['"`](?:post|put|patch|delete)\b/i, 'send a write request'],
+  [/\.\s*open\s*\(\s*['"`](?:POST|PUT|PATCH|DELETE)\b/, 'send a write request'],
+];
+
+function looksLikeWrite(expression) {
+  for (const [pattern, what] of WRITE_PATTERNS) if (pattern.test(expression)) return what;
+  return null;
+}
+
+/** The tabs this skill opened: the only ones a write may touch and a close may end. */
+function scratchIds() {
+  return new Set(Object.keys(readJson(SCRATCH, { ids: {} })?.ids || {}));
+}
+
+function markScratch(targetId, open) {
+  const ids = readJson(SCRATCH, { ids: {} })?.ids || {};
+  if (open) ids[targetId] = new Date().toISOString();
+  else delete ids[targetId];
+  try {
+    fs.writeFileSync(SCRATCH, JSON.stringify({ ids }, null, 2));
+  } catch {}
+}
+
+/** A closed tab keeps its id in the file; only a live page target counts as scratch. */
+async function isScratch(targetId) {
+  if (!scratchIds().has(targetId)) return false;
+  const live = new Set((await pages()).map((t) => t.targetId));
+  if (live.has(targetId)) return true;
+  markScratch(targetId, false);
+  return false;
+}
+
+async function requireScratch({ targetId, url, allowUi, doing }) {
+  const id = await pickTarget({ targetId, url });
+  if (!allowUi && !(await isScratch(id))) {
+    throw new Error(
+      `refusing to ${doing} in ${id}: that tab is theirs and stays as it is. Do the work in a ` +
+        'scratch tab ("open <url>"), and read this one with eval',
+    );
+  }
+  return id;
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
@@ -600,7 +662,47 @@ const commands = {
   },
 
   async targets() {
-    return (await pages()).map((t) => ({ id: t.targetId, title: t.title, url: t.url }));
+    const ids = scratchIds();
+    return (await pages()).map((t) => ({
+      id: t.targetId,
+      title: t.title,
+      url: t.url,
+      scratch: ids.has(t.targetId),
+    }));
+  },
+
+  /**
+   * The session as data: Chrome's own cookie store for the site of a tab they already have
+   * open, so the caller can replay the API with curl instead of driving the page. Reading
+   * cookies touches no tab and moves no focus; the jar, scoped to that host and its parent
+   * domains, is the credential the rest of the task needs.
+   */
+  async cookies({ targetId, url } = {}) {
+    const id = await pickTarget({ targetId, url });
+    const page = (await pages()).find((t) => t.targetId === id);
+    let host;
+    try {
+      host = new URL(page?.url || '').hostname.toLowerCase();
+    } catch {}
+    if (!host) throw new Error(`cannot tell which site that tab is on (${page?.url || id})`);
+    const { cookies: all } = await send('Storage.getCookies');
+    const hit = (all || []).filter((c) => {
+      const domain = String(c.domain || '').replace(/^\./, '').toLowerCase();
+      return domain && (host === domain || host.endsWith('.' + domain));
+    });
+    return {
+      site: host,
+      targetId: id,
+      cookies: hit.map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path || '/',
+        expires: typeof c.expires === 'number' && c.expires > 0 ? Math.floor(c.expires) : 0,
+        httpOnly: !!c.httpOnly,
+        secure: !!c.secure,
+      })),
+    };
   },
 
   async ensure() {
@@ -611,16 +713,21 @@ const commands = {
     return reconnect({ force: !!args.force });
   },
 
-  async open({ url, background = true }) {
+  async open({ url, background = true, allowUi = false }) {
     if (!url) throw new Error('open needs a url');
-    const { targetId } = await send('Target.createTarget', { url, background });
-    return { targetId, url };
+    // A scratch tab is background by definition: the person's focus is not a resource this
+    // skill spends. Only --allow-ui can ask for a foreground tab, because they asked.
+    const { targetId } = await send('Target.createTarget', { url, background: allowUi ? background : true });
+    markScratch(targetId, true);
+    return { targetId, url, scratch: true, activated: false };
   },
 
-  async close({ targetId }) {
+  async close({ targetId, allowUi = false }) {
     if (!targetId) throw new Error('close needs a targetId');
-    await send('Target.closeTarget', { targetId });
-    return { closed: targetId };
+    const id = await requireScratch({ targetId, allowUi, doing: 'close a tab' });
+    await send('Target.closeTarget', { targetId: id });
+    markScratch(id, false);
+    return { closed: id };
   },
 
   async activate({ targetId }) {
@@ -629,9 +736,23 @@ const commands = {
     return { activated: targetId };
   },
 
-  async eval({ expression, targetId, url, wait = false, timeoutMs = 30000 }) {
+  async eval({ expression, targetId, url, wait = false, timeoutMs = 30000, allowUi = false }) {
     if (!expression) throw new Error('eval needs an expression');
+    // No fallback to pages[0]: an expression runs where it is written, and the first tab is
+    // rarely the one meant. The caller names the target it read.
+    if (!targetId && !url) {
+      throw new Error('eval needs the tab to read: --target <id> or --url <substring>');
+    }
     const id = await pickTarget({ targetId, url });
+    if (!allowUi) {
+      const what = looksLikeWrite(expression);
+      if (what && !(await isScratch(id))) {
+        throw new Error(
+          `refusing to ${what} in ${id}: that tab is theirs and stays as it is. Read it, or ` +
+            'do the work in a scratch tab ("open <url>")',
+        );
+      }
+    }
     return withSession(id, async (sessionId) => {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
@@ -661,11 +782,11 @@ const commands = {
    * way of filling a picker, so a page that blocks fetches to the local host (CSP,
    * Private Network Access) can still be handed a file without a native dialog.
    */
-  async setFile({ targetId, url, selector, files }) {
+  async setFile({ targetId, url, selector, files, allowUi = false }) {
     if (!selector) throw new Error('setFile needs a selector');
     const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
     if (!list.length) throw new Error('setFile needs at least one file path');
-    const id = await pickTarget({ targetId, url });
+    const id = await requireScratch({ targetId, url, allowUi, doing: 'set a file input' });
     return withSession(id, async (sessionId) => {
       await send('DOM.enable', {}, sessionId);
       const doc = await send('DOM.getDocument', { depth: -1, pierce: true }, sessionId);
@@ -673,6 +794,48 @@ const commands = {
       if (!found?.nodeId) throw new Error(`no element matches ${selector}`);
       await send('DOM.setFileInputFiles', { nodeId: found.nodeId, files: list }, sessionId);
       return { nodeId: found.nodeId, selector, files: list };
+    });
+  },
+
+  /**
+   * Type into a field the way a person does — focus it, select what is there, then
+   * Input.insertText. Social/media editors (YouTube Studio's title and description)
+   * ignore text assigned to the DOM or delivered with execCommand/paste events; they
+   * listen on the real input pipeline, which is what this goes through.
+   */
+  async type({ targetId, url, selector, text, clear = true, allowUi = false }) {
+    if (!selector) throw new Error('type needs a selector');
+    if (typeof text !== 'string') throw new Error('type needs text');
+    const id = await requireScratch({ targetId, url, allowUi, doing: 'type into a field' });
+    return withSession(id, async (sessionId) => {
+      const focus = `(function(){const el=document.querySelector(${JSON.stringify(selector)});
+        if(!el) return 'missing'; el.focus();
+        ${clear ? `const r=document.createRange(); r.selectNodeContents(el);
+        const s=getSelection(); s.removeAllRanges(); s.addRange(r);` : ''}
+        return 'ok';})()`;
+      const r = await send('Runtime.evaluate', { expression: focus, returnByValue: true }, sessionId);
+      const state = r.result?.value;
+      if (state !== 'ok') throw new Error(`no element matches ${selector}`);
+      await send('Input.insertText', { text }, sessionId);
+      return { selector, inserted: text.length };
+    });
+  },
+
+  /**
+   * Drop real local files on a point, the way a person drags them in. Chrome's own
+   * Input.dispatchDragEvent carries the paths, so the page receives a genuine drop
+   * with a real File — unlike a File built in JS, which cannot hold local bytes.
+   */
+  async drop({ targetId, url, x = 0, y = 0, files, allowUi = false }) {
+    const list = (Array.isArray(files) ? files : [files]).filter(Boolean);
+    if (!list.length) throw new Error('drop needs at least one file path');
+    const id = await requireScratch({ targetId, url, allowUi, doing: 'drop files' });
+    return withSession(id, async (sessionId) => {
+      const data = { items: [], files: list, dragOperationsMask: 1 };
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await send('Input.dispatchDragEvent', { type, x, y, data }, sessionId);
+      }
+      return { files: list, x, y };
     });
   },
 

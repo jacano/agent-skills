@@ -20,6 +20,12 @@
  * Every command prints JSON on stdout and exits non-zero on failure — except `ensure`,
  * which exits 0 while Chrome is still showing the Allow dialog, because that is a state to
  * wait in, not a command to repeat.
+ *
+ * 3.0.0 makes it read-only by default, because the window is theirs: `open`, `close`,
+ * `activate`, `shot`, `setFile`, `type` and `drop` refuse unless the caller passes
+ * --allow-ui; `eval` must name the tab it reads (--target or --url) and refuses an
+ * expression that would navigate or click; `cookies` turns their session into a curl
+ * cookie jar, so the work happens outside the browser.
  */
 
 import fs from 'node:fs';
@@ -143,6 +149,95 @@ function tailLog(lines = 12) {
   } catch {
     return '';
   }
+}
+
+// ---------------------------------------------------------------------------
+// Their tabs are read; work happens in a tab this skill opened, in the background
+// ---------------------------------------------------------------------------
+
+/**
+ * The two commands that take the person's screen: `activate` switches to a tab, and `shot`
+ * brings one forward so Chrome will rasterise it. Nothing that reads an API needs either, so
+ * they refuse unless the caller passes --allow-ui — the person asked for their window.
+ */
+const FOCUS_COMMANDS = new Set(['activate', 'shot']);
+
+/**
+ * The gate every command passes before the switch can touch anything. Returns a refusal to
+ * print, or null to go ahead. Writing is not decided here: the daemon refuses a write in any
+ * tab that is not a scratch tab, because only the daemon remembers which tabs it opened.
+ */
+function refuse(cmd, flags, allowUi) {
+  if (FOCUS_COMMANDS.has(cmd) && !allowUi) {
+    return {
+      ok: false,
+      error: `"${cmd}" takes the person's screen; this skill never does that on its own`,
+      next:
+        'read the page with "eval --target <id>" (no focus), or do the work in a scratch tab ' +
+        'with "open <url>". Only with --allow-ui, when they asked for their window.',
+    };
+  }
+
+  if (cmd === 'open' && flags.foreground && !allowUi) {
+    return {
+      ok: false,
+      error: '"open --foreground" would switch to a new tab; a scratch tab stays in the background',
+      next: 'open it without --foreground, work there with "eval --target <id>", then close it',
+    };
+  }
+
+  if (cmd !== 'eval') return null;
+
+  // Never "the first tab": that is how an expression lands on a page the caller never meant.
+  if (!flags.url && !flags.target) {
+    return {
+      ok: false,
+      error: 'eval must name the tab it reads: --target <id> or --url <substring>',
+      next: 'run "targets" to see the pages they have open; the tab stays where it is',
+    };
+  }
+
+  return null;
+}
+
+/** Keep a value out of the transcript: write it, print where it went. */
+function saveValue(file, reply) {
+  const target = path.resolve(file);
+  const value = reply.result;
+  const text =
+    value === undefined
+      ? 'undefined'
+      : typeof value === 'string'
+        ? value
+        : JSON.stringify(value, null, 2);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, text, { mode: 0o600 });
+  return {
+    ok: true,
+    out: target,
+    bytes: Buffer.byteLength(text),
+    type: Array.isArray(value) ? 'array' : typeof value,
+    note: 'value written to the file, not printed',
+  };
+}
+
+/** A curl cookie jar for one site: the session moves to curl, the tab stays put. */
+function writeJar(file, cookies, site) {
+  const target = path.resolve(file);
+  const lines = [
+    '# Netscape HTTP Cookie File',
+    `# ${site}, written by chrome-cdp; replay with: curl -b ${target}`,
+    '',
+    ...cookies.map((c) => {
+      const domain = (c.httpOnly ? '#HttpOnly_' : '') + c.domain;
+      const subdomains = c.domain.startsWith('.') ? 'TRUE' : 'FALSE';
+      const expires = c.expires > 0 ? c.expires : 0;
+      return [domain, subdomains, c.path || '/', c.secure ? 'TRUE' : 'FALSE', expires, c.name, c.value].join('\t');
+    }),
+  ];
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, lines.join('\n') + '\n', { mode: 0o600 });
+  return target;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +404,7 @@ function parse(argv) {
       continue;
     }
     const name = a.slice(2);
-    if (['wait', 'foreground', 'force'].includes(name)) flags[name] = true;
+    if (['wait', 'foreground', 'force', 'allow-ui', 'show-values'].includes(name)) flags[name] = true;
     else flags[name] = argv[++i];
   }
   return { flags, rest };
@@ -367,9 +462,12 @@ async function doctor() {
 
 const { flags, rest } = parse(process.argv.slice(2));
 const cmd = rest[0];
+const allowUi = flags['allow-ui'] === true || process.env.CDP_ALLOW_UI === '1';
 let out;
 
-switch (cmd) {
+const refusal = refuse(cmd, flags, allowUi);
+if (refusal) out = refusal;
+else switch (cmd) {
   case undefined:
   case 'help':
     out = {
@@ -381,12 +479,18 @@ switch (cmd) {
         'doctor                             state, recent events, and what to do next',
         'logs [n]                           the last n telemetry events (default 20)',
         'ping                               {port, product, protocol, pages}',
-        'targets                            every page target: {id, title, url}',
-        'eval [--url substr] [--target id] [--wait] [--timeout ms] <expression>',
-        'open <url> [--foreground]          background tab by default',
-        'close <targetId>',
-        'activate <targetId>                brings a tab to the front',
-        'shot <file> [--url substr] [--target id]',
+        'targets                            every page target: {id, title, url, scratch}',
+        'eval [--target id | --url substr] [--wait] [--timeout ms] [--out file] <expression>',
+        '                                   reads anywhere; a writing expression only in a scratch tab',
+        'cookies --url substr [--target id] [--out jar] [--show-values]',
+        '                                   curl cookie jar for a site they already have open',
+        'open <url>                         a scratch tab in the background; never takes the focus',
+        'close <targetId>                   a scratch tab this skill opened, and nothing else',
+        'setFile --selector "css" <file...>  scratch tab only: point a file input at local files',
+        'type --selector "css" <text>       scratch tab only: type into a field',
+        'drop <file...> [--x n --y n]       scratch tab only: drop local files on the page',
+        'activate <targetId>                TAKES THE SCREEN (--allow-ui): bring a tab to the front',
+        'shot <file> [--url substr]         TAKES THE SCREEN (--allow-ui): forces a tab forward to render',
         'reconnect [--force]                re-dial after Chrome closed the socket',
         'stop [--force]                     close the daemon; --force when it holds a grant',
         'probe                              what discovery sees, without spending the grant',
@@ -431,6 +535,36 @@ switch (cmd) {
     out = await call('targets');
     break;
 
+  case 'cookies': {
+    if (!flags.url && !flags.target) {
+      out = {
+        ok: false,
+        error: 'cookies needs --url <site> or --target <id>: the jar is scoped to a tab they already have open',
+        next: 'run "targets" to see which sites are open',
+      };
+      break;
+    }
+    const r = await call('cookies', { url: flags.url, targetId: flags.target });
+    if (!r.ok) {
+      out = r;
+      break;
+    }
+    const jar = writeJar(flags.out || path.join(HOME, 'jar.txt'), r.result.cookies, r.result.site);
+    out = {
+      ok: true,
+      site: r.result.site,
+      jar,
+      count: r.result.cookies.length,
+      names: r.result.cookies.map((c) => c.name),
+      note: 'values are in the jar, not in this output; replay with: curl -b <jar>',
+    };
+    if (flags['show-values']) {
+      out.cookies = r.result.cookies;
+      out.note = 'values printed because --show-values: this output now holds a live session';
+    }
+    break;
+  }
+
   case 'reconnect':
     out = await call('reconnect', { force: !!flags.force }, { waitMs: 8000 });
     break;
@@ -447,12 +581,14 @@ switch (cmd) {
       targetId: flags.target,
       wait: !!flags.wait,
       timeoutMs: Number(flags.timeout || 30000),
+      allowUi,
     });
+    if (out && out.ok && flags.out) out = saveValue(flags.out, out);
     break;
   }
 
   case 'open':
-    out = await call('open', { url: rest[1], background: !flags.foreground });
+    out = await call('open', { url: rest[1], background: !flags.foreground, allowUi });
     break;
 
   case 'setFile': {
@@ -467,12 +603,48 @@ switch (cmd) {
       files,
       url: flags.url,
       targetId: flags.target,
+      allowUi,
+    });
+    break;
+  }
+
+  case 'type': {
+    const selector = flags.selector;
+    const text = rest.slice(1).join(' ');
+    if (!selector || !text) {
+      out = { ok: false, error: 'type needs --selector "css" and the text to type' };
+      break;
+    }
+    out = await call('type', {
+      selector,
+      text,
+      clear: !flags.append,
+      url: flags.url,
+      targetId: flags.target,
+      allowUi,
+    });
+    break;
+  }
+
+  case 'drop': {
+    const files = rest.slice(1);
+    if (!files.length) {
+      out = { ok: false, error: 'drop needs one or more file paths' };
+      break;
+    }
+    out = await call('drop', {
+      files,
+      x: Number(flags.x || 0),
+      y: Number(flags.y || 0),
+      url: flags.url,
+      targetId: flags.target,
+      allowUi,
     });
     break;
   }
 
   case 'close':
-    out = await call('close', { targetId: rest[1] });
+    out = await call('close', { targetId: rest[1], allowUi });
     break;
 
   case 'activate':

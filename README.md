@@ -5,7 +5,7 @@ it is a task that fails silently when it is done by guesswork.
 
 | Skill | Does | Needs |
 | --- | --- | --- |
-| [`chrome-cdp/`](chrome-cdp/SKILL.md) | Drives the person's own Chrome — already signed in — over the DevTools protocol, and keeps the one connection Chrome allows alive. | Node 22+ |
+| [`chrome-cdp/`](chrome-cdp/SKILL.md) | Reads the person's own Chrome without disturbing it: curl first with their session as a cookie jar, read-only eval on a tab already open, work in a background scratch tab, and the one connection Chrome allows kept alive. | Node 22+ |
 | [`cloudflare-pages/`](cloudflare-pages/SKILL.md) | Publishes a static folder to Cloudflare Pages, behind a password or signed expiring links checked at the edge. | Node (npx), Python, a Cloudflare login |
 
 Read a skill's `SKILL.md`, then run its scripts from the root of this repository. No
