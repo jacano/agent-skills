@@ -109,9 +109,17 @@ function ensure({ force = false } = {}) {
 }
 
 async function dial(force) {
+  const found = endpoints();
   let target = null;
-  for (const e of endpoints()) if (!target && (await listening(e.port))) target = e;
-  if (!target) return set('failed', 'Chrome is not running, or remote debugging is not allowed in it');
+  for (const e of found) if (!target && (await listening(e.port))) target = e;
+  if (!target) {
+    return set(
+      'failed',
+      found.length
+        ? `port ${found[0].port} is in DevToolsActivePort but nothing listens there: Chrome was closed or restarted`
+        : 'no DevToolsActivePort: Chrome is not running, or remote debugging is off for this browser instance',
+    );
+  }
 
   const url = await socketUrl(target);
   // Chrome mints a new id each time it starts, so a no lasts exactly one run.
@@ -231,6 +239,17 @@ async function settled(id, timeoutMs) {
 }
 
 const commands = {
+  /** Is Chrome listening? A TCP connect only: no client, no dialog, nothing to click. */
+  async probe() {
+    const found = endpoints();
+    let live = null;
+    for (const e of found) if (!live && (await listening(e.port))) live = e;
+    return {
+      endpoint: live ? { port: live.port, source: process.env.CDP_PORT ? 'CDP_PORT' : 'DevToolsActivePort' } : null,
+      ports: found.map((e) => e.port),
+    };
+  },
+
   async status() {
     const live = state.phase === 'attached' && (await send('Browser.getVersion', {}, undefined, 1000).then(() => true, () => false));
     return { ...state, attached: live, version: VERSION };
@@ -349,6 +368,12 @@ const server = net.createServer({ allowHalfOpen: true }, (sock) => {
 
 process.on('uncaughtException', (e) => log(e.stack));
 process.on('unhandledRejection', (e) => log(e?.stack || String(e)));
+
+// `cdp.mjs status` asks before anything starts a daemon: answering must not outlive the question.
+if (process.argv.includes('--probe')) {
+  console.log(JSON.stringify(await commands.probe()));
+  process.exit(0);
+}
 
 fs.mkdirSync(HOME, { recursive: true });
 server.once('error', () => process.exit(0)); // another daemon owns the pipe

@@ -75,6 +75,7 @@ test('only ensure connects, and one dialog serves everything after it', async ()
   const t = await setup();
   await t.chrome('fast');
   assert.equal((await t.run('status')).phase, 'no-daemon');
+  assert.equal((await t.run('status')).listening, true);
   assert.match((await t.run('tabs')).error, /run ensure/);
   assert.equal(t.dialogs(), 0);
   for (let i = 0; i < 3; i++) {
@@ -129,10 +130,34 @@ test('a Chrome restart asks once, and a closed Chrome not at all', async () => {
   await t.run('ensure');
   await quit();
   await t.until('disconnected');
-  assert.equal((await t.run('ensure')).phase, 'failed');
+  const closed = await t.run('ensure');
+  assert.equal(closed.phase, 'failed');
+  assert.equal(closed.listening, false);
   await t.chrome('fast', 'run-2');
   assert.equal((await t.run('ensure')).attached, true);
   assert.equal(t.dialogs(), 2);
+});
+
+test('status probes the port, so the checkbox is only mentioned when it is really off', async () => {
+  const t = await setup();
+  const quit = await t.chrome('fast');
+
+  const before = await t.run('status');
+  assert.equal(before.phase, 'no-daemon');
+  assert.equal(before.listening, true);
+  assert.match(before.next, /listening on port/);
+  assert.equal(t.dialogs(), 0); // a TCP connect is not a client, so it spends no dialog
+
+  await quit();
+  await sleep(400);
+  const after = await t.run('status');
+  assert.equal(after.listening, false);
+  assert.match(after.next, /chrome:\/\/inspect/);
+
+  const failed = await t.run('ensure');
+  assert.equal(failed.phase, 'failed');
+  assert.equal(failed.listening, false);
+  assert.equal(t.dialogs(), 0); // nothing to click when nothing listens
 });
 
 test('read opens a background tab, returns the page and closes the tab', async () => {

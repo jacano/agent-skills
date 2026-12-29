@@ -7,14 +7,16 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { HOME, LOG, PIPE } from './cdp-paths.mjs';
 
+const DAEMON = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cdp-daemon.mjs');
+
 const USAGE = [
   'ensure [--force]           connect to Chrome; the only command that can show the Allow dialog',
-  'status                     is it connected? never asks the person',
+  'status                     connected, and whether Chrome is listening; never asks the person',
   'read <url|tab id>          title, url and text; a url is opened in the background and closed again',
   'tabs                       the open tabs, with their ids',
   'open <url>                 a background tab that stays, for pages that need more than one step',
@@ -27,6 +29,16 @@ const USAGE = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** A TCP connect to the DevTools port: no client, no dialog, so it can never ask them anything. */
+function probe() {
+  const r = spawnSync(process.execPath, [DAEMON, '--probe'], { encoding: 'utf8', timeout: 5000 });
+  try {
+    return JSON.parse(String(r.stdout).trim().split('\n').pop());
+  } catch {
+    return null;
+  }
+}
 
 /** One request to the daemon. Null when there is no daemon. */
 function call(cmd, args = {}) {
@@ -47,10 +59,22 @@ function call(cmd, args = {}) {
 
 async function ensure(force) {
   if (!(await call('status'))) {
+    const p = probe();
+    // Nothing is listening, so a daemon could only fail: say what is missing instead of asking
+    // them to check a box they may already have checked.
+    if (p && !p.endpoint) {
+      return {
+        ok: false,
+        attached: false,
+        phase: 'failed',
+        listening: false,
+        next: SETUP,
+        error: p.ports.length ? `port ${p.ports[0]} is written but not listening` : 'Chrome is not listening for DevTools',
+      };
+    }
     fs.mkdirSync(HOME, { recursive: true });
     const log = fs.openSync(LOG, 'w');
-    const daemon = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cdp-daemon.mjs');
-    spawn(process.execPath, [daemon], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref();
+    spawn(process.execPath, [DAEMON], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref();
     for (let i = 0; i < 50 && !(await call('status')); i++) await sleep(100);
   }
   let r = await call('ensure', { force });
@@ -58,7 +82,7 @@ async function ensure(force) {
     await sleep(200);
     r = await call('status');
   }
-  return r;
+  return describe(r);
 }
 
 /** Cookies and API calls are secrets: they go to a file, and only an outline is printed. */
@@ -83,17 +107,43 @@ function save(cmd, file, r) {
   return { ok: true, file: target, ...outline };
 }
 
+const SETUP =
+  'ask them once to tick "Allow remote debugging for this browser instance" in chrome://inspect/#remote-debugging';
+
 const NEXT = {
   waiting: 'Chrome is showing the Allow dialog. Tell the person once and wait; the click connects by itself',
   declined: 'the person said no. Ask them; only on a yes, run ensure --force',
-  failed: 'Chrome must be running, with the box in chrome://inspect/#remote-debugging checked',
+  failed: `Chrome is not listening for DevTools. ${SETUP}`,
 };
 
 function describe(r) {
-  if (!r) return { ok: false, attached: false, phase: 'no-daemon', next: 'run ensure' };
+  if (!r) {
+    const p = probe();
+    const listening = !!p?.endpoint;
+    return {
+      ok: false,
+      attached: false,
+      phase: 'no-daemon',
+      listening,
+      port: p?.endpoint?.port ?? null,
+      next: listening
+        ? `Chrome is listening on port ${p.endpoint.port}: run ensure. The Allow click is the only question left`
+        : `Chrome is not listening for DevTools. ${SETUP}`,
+    };
+  }
   if (!r.ok) return r;
   const { attached, phase } = r.result;
-  return { ok: attached, ...r.result, ...(attached ? {} : { next: NEXT[phase] ?? 'run ensure' }) };
+  const out = { ok: attached, ...r.result, ...(attached ? {} : { next: NEXT[phase] ?? 'run ensure' }) };
+  // The two states that make a caller ask about the checkbox: say whether Chrome is listening
+  // before they ask, because a port that answers means the box is already ticked.
+  if (!attached && ['failed', 'disconnected'].includes(phase)) {
+    const p = probe();
+    if (p) {
+      out.listening = !!p.endpoint;
+      out.port = p.endpoint?.port ?? p.ports[0] ?? null;
+    }
+  }
+  return out;
 }
 
 const argv = process.argv.slice(2);
@@ -104,7 +154,7 @@ if (at >= 0) timeoutMs = Number(argv.splice(at, 2)[1]) || undefined;
 const [cmd, where, ...rest] = argv.filter((a) => a !== '--force');
 
 let out;
-if (cmd === 'ensure') out = describe(await ensure(force));
+if (cmd === 'ensure') out = await ensure(force);
 else if (cmd === 'status') out = describe(await call('status'));
 else if (['tabs', 'stop'].includes(cmd)) out = await call(cmd);
 else if (['read', 'open', 'close', 'eval'].includes(cmd)) {
