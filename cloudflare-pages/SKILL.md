@@ -158,9 +158,9 @@ or files you would not hand to whoever has the password.
 
 Windows, Node 24, wrangler 4.171, against a live Cloudflare account: a four-file site gated
 with the template worker (401 without, 401 with a wrong password, 200 with the right one); the
-suffixed-subdomain case (`model-bench` → `model-bench-ci3.pages.dev`) and its cure (recreate
-as `model-bench-jacano`, deploy, delete the old project); the `secret put`-before-`create`
-failure and its fix. The signed-link path is covered by
+suffixed-subdomain case (a project name already taken elsewhere → `name-ci3.pages.dev` on the
+new project) and its cure (recreate it under a free name, deploy, delete the old project); the
+`secret put`-before-`create` failure and its fix. The signed-link path is covered by
 `node --test cloudflare-pages/tests/worker.test.mjs`: a Python-signed token sets the cookie and
 redirects cleanly, the cookie opens an asset, and tampered, wrong-password and expired links
 are rejected. It was also checked live with wrangler 4.177: link → 302 + `Set-Cookie`, cookie

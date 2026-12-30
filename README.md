@@ -11,13 +11,6 @@ it is a task that fails silently when it is done by guesswork.
 Read a skill's `SKILL.md`, then run its scripts from the root of this repository. No
 packages, nothing to install.
 
-## Where this sits
-
-| Repository | Holds |
-| --- | --- |
-| **agent-skills** (here) | Procedures an agent follows, with the code they need. |
-| [model-bench](https://github.com/jacano/model-bench) | The benchmark that chooses the model menu, and the page it publishes behind a password. |
-
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
